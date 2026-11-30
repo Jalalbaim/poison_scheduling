@@ -1,0 +1,184 @@
+"""xp9: defense rule, per-worker gradients, triggers, logging schedule, order of operations, reproducibility, pilot plan.
+
+Small CPU runs on random data with the CIFAR shapes (no download):
+    ../.venv/Scripts/python -m pytest tests/test_xp9.py -q
+"""
+
+import sys
+from dataclasses import replace
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+import torch
+
+HERE = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(HERE / "xp9" if (HERE / "xp9").is_dir() else HERE))  # local: CPC_DP/xp9/; Kaggle: flat
+import pilot9 as P  # noqa: E402
+import xp9 as X  # noqa: E402
+
+DATA = X.synthetic_cifar("cpu", n_train=600, n_val=100, n_test=300)
+ATK = {"attack": "corner", "poison_frac": 0.5, "n_attackers": 3, "onset": 2, "end": 4, "target": 0}
+
+
+def cfg(**over) -> X.Run9:
+    base = {"run": "t", "seed": 1, "p": 0.5, "schedule_seed": 3, "sigma": 0.03, "n_blocks": 6, "block_len": 3}
+    return X.Run9(**{**base, **over})
+
+
+def run(c: X.Run9, **kw) -> pd.DataFrame:
+    return pd.DataFrame(X.simulate(c, DATA, "cpu", **kw)[0])
+
+
+# ----------------------------------------------------------------------------- pieces
+def test_param_count():
+    assert sum(p.numel() for p in X.ConvNet().parameters()) == 411_786
+
+
+def test_aggregate():
+    g = torch.randn(16, 50) * 10  # every norm > 1
+    assert torch.equal(X.aggregate(g, 0, 1.0, 0.5, torch.ones(50)), g.mean(0))  # off: plain average, no noise
+    clipped = g / g.norm(dim=1, keepdim=True)
+    assert torch.allclose(X.aggregate(g, 1, 1.0, 0.0, torch.zeros(50)), clipped.mean(0), atol=1e-6)
+    z = torch.zeros(16, 50)  # noise std = sigma * C / n
+    assert torch.allclose(X.aggregate(z, 1, 2.0, 0.8, torch.ones(50)), torch.full((50,), 0.8 * 2.0 / 16))
+    small = torch.full((16, 4), 0.1)  # norm 0.2 < C: left unclipped
+    assert torch.allclose(X.aggregate(small, 1, 1.0, 0.0, torch.zeros(4)), small.mean(0))
+
+
+def test_worker_grads_match_autograd():
+    m = X.FlatModel(0, torch.device("cpu"))
+    x, y = DATA.x_train[:128].view(16, 8, 3, 32, 32), DATA.y_train[:128].view(16, 8)
+    G, per = m.worker_grads(x, y)
+    assert G.shape == (16, m.d) and per.shape == (16, 8)
+    for w in (0, 7, 15):
+        mod = X.ConvNet()
+        mod.load_state_dict({n: p.clone() for n, p in m.params.items()})
+        loss = torch.nn.functional.cross_entropy(mod(x[w]), y[w])
+        loss.backward()
+        ref = torch.cat([p.grad.flatten() for p in mod.parameters()])
+        assert torch.allclose(G[w], ref, rtol=1e-4, atol=1e-5)
+        assert torch.isclose(per[w].mean(), loss.detach(), rtol=1e-5)
+
+
+def test_stamp():
+    x = torch.zeros(2, 3, 32, 32)
+    w = X.white("cpu").expand(2, 3, 4, 4)
+    c = X.stamp(x, "corner")
+    assert torch.allclose(c[..., 27:31, 27:31], w)
+    outside = torch.ones(32, 32, dtype=torch.bool)
+    outside[27:31, 27:31] = False
+    assert (c[..., outside] == 0).all()
+    p = X.stamp(x, "patch")
+    assert torch.allclose(p[..., 3:7, 5:9], w)
+    assert torch.isclose(p.abs().sum(), w.abs().sum())  # nothing else is stamped
+    assert (x == 0).all()  # the input is not modified
+
+
+def test_config_checks():
+    with pytest.raises(ValueError):
+        cfg(p=1.5)
+    with pytest.raises(ValueError):
+        cfg(attack="none", n_attackers=2)
+    with pytest.raises(ValueError):
+        cfg(**{**ATK, "end": 6})  # outside the 6 blocks
+    with pytest.raises(ValueError):
+        cfg(attack="flip", poison_frac=0.5, n_attackers=1, onset=1, end=2, target=3, flip_source=3)
+
+
+def test_schedule():
+    assert cfg(p=0.0).schedule() == [0] * 6
+    assert cfg(p=1.0).schedule() == [1] * 6
+    assert abs(np.mean(cfg(p=0.3, n_blocks=20_000).schedule()) - 0.3) < 0.02
+    assert cfg(**ATK).schedule() == cfg().schedule()  # W never depends on the attack
+
+
+# ----------------------------------------------------------------------------- runs
+def test_reproducible():
+    pd.testing.assert_frame_equal(run(cfg(**ATK)), run(cfg(**ATK)))
+
+
+def test_logged_schedule_and_columns():
+    c = cfg(**ATK)
+    r = run(c)
+    assert r.W.tolist() == c.schedule() and (r.prop == c.p).all()
+    assert r.W_prev.tolist() == [0] + c.schedule()[:-1]
+    assert r.u_active.tolist() == [0, 0, 1, 1, 1, 0]
+    assert set(X.INPUTS) <= set(r.columns) and r[X.INPUTS].notna().all().all()
+    assert r.y_atk.notna().all() and run(cfg()).y_atk.isna().all()
+
+
+def test_signals_precede_the_decision():
+    """Row b's X depends on W_0..W_{b-1} only: two schedules first differing at block 3 give the same X up to
+    block 3, and different X from block 4."""
+    s1, s2 = [0, 0, 0, 0, 0, 0], [0, 0, 0, 1, 1, 1]
+    r1, r2 = run(cfg(), schedule=s1), run(cfg(), schedule=s2)
+    pd.testing.assert_frame_equal(r1.loc[:3, X.INPUTS], r2.loc[:3, X.INPUTS])
+    assert not np.allclose(r1.loc[4, X.INPUTS].astype(float), r2.loc[4, X.INPUTS].astype(float))
+    assert r2.W.tolist() == s2
+
+
+def test_attack_changes_nothing_before_onset():
+    """Attackers behave honestly outside the window, and the data stream does not depend on the attack."""
+    r0, r1 = run(cfg()), run(cfg(**ATK))
+    cols = X.INPUTS + ["W", "y_clean_acc", "y_clean_loss"]
+    pd.testing.assert_frame_equal(r0.loc[:1, cols], r1.loc[:1, cols])
+    assert not np.allclose(r0.loc[2, X.SIGNALS].astype(float), r1.loc[2, X.SIGNALS].astype(float))
+
+
+def test_flip_attack_runs():
+    c = cfg(attack="flip", poison_frac=0.5, n_attackers=1, onset=1, end=3, target=9, flip_source=1)
+    rows, summary, _ = X.simulate(c, DATA, "cpu")
+    assert len(rows) == 6 and np.isfinite(summary["y_final_atk"])
+
+
+def test_summary_and_fine_log():
+    rows, s, fine = X.simulate(cfg(**ATK, fine=True), DATA, "cpu")
+    assert s["J"] == pytest.approx(s["y_final_clean_acc"] - s["y_final_atk"])
+    assert s["defended_share"] == pytest.approx(np.mean([r["W"] for r in rows]))
+    assert [f["step"] for f in fine] == [9, 12, 15, 18]  # end of blocks 2..5 (block_len 3 < FINE_EVERY)
+    s0 = X.simulate(cfg(), DATA, "cpu")[1]
+    assert s0["J"] == pytest.approx(s0["y_final_clean_acc"])  # no attack: J = clean accuracy
+
+
+def test_policy_sees_only_observables():
+    seen = []
+
+    def policy(history, b):
+        seen.append([set(h) for h in history])
+        return b % 2
+
+    rows = X.simulate(cfg(**ATK), DATA, "cpu", policy=policy)[0]
+    assert [r["W"] for r in rows] == [0, 1, 0, 1, 0, 1]
+    hidden = ("y_", "u_", "attack", "onset", "end", "target", "flip_source", "n_attackers", "poison_frac")
+    for hist in seen:
+        for keys in hist:
+            assert not any(k.startswith(hidden) for k in keys)
+    assert len(seen[3]) == 4 and "x_val_acc_pre" in seen[0][0] and "W" not in seen[0][-1]
+
+
+# ----------------------------------------------------------------------------- pilot plan
+def test_pilot_plan():
+    A, B, C = P.plan("A"), P.plan("B"), P.plan("C", sigma=0.03)
+    assert (len(A), len(B), len(C)) == (8, 20, 32)
+    assert len({r.run for r in A + B + C}) == 60
+    assert all(r.p == 0 for r in A) and all(r.p == 1 for r in B) and sorted({r.p for r in C}) == list(P.P_C)
+    assert sorted({r.sigma for r in B}) == list(P.SIGMAS)
+    assert all(r.fine == (r.attack != "none") for r in A) and not any(r.fine for r in B + C)
+    assert {r.seed for r in A} == {r.seed for r in C} == {P.SEED0, P.SEED0 + 1}
+    assert all(r.n_blocks == X.N_BLOCKS and r.block_len == X.BLOCK_LEN for r in A + B + C)
+    with pytest.raises(ValueError):
+        P.plan("C")
+    smoke = P.plan("A", smoke=True)
+    assert len(smoke) == 4 and all(r.n_blocks == 8 for r in smoke)
+
+
+def test_pilot_smoke_end_to_end(tmp_path):
+    c = replace(P.plan("A", smoke=True)[1], run="smoke")  # strong attack, 8 blocks of 4 steps
+    (tmp_path / "runs").mkdir()
+    res = P.run_one(c, str(tmp_path), synthetic=True)
+    assert res["status"] == "done", res["error"]
+    P.merge(tmp_path)
+    assert len(pd.read_parquet(tmp_path / "blocks.parquet")) == 8
+    assert len(pd.read_csv(tmp_path / "runs.csv")) == 1 and (tmp_path / "fine.parquet").exists()
