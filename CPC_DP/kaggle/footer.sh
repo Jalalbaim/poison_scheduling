@@ -2,7 +2,7 @@
 # 3. Tests (testbed reproducibility + onset-twin plans). Stops here on failure.
 # ---------------------------------------------------------------------------
 echo "== tests"
-"$PY" -m pytest tests/test_testbed.py tests/test_onset_twins.py tests/test_xp7.py tests/test_xp8.py tests/test_learn8.py -q
+"$PY" -m pytest tests/test_testbed.py tests/test_onset_twins.py tests/test_xp7.py tests/test_xp8.py tests/test_learn8.py tests/test_xp9.py -q
 
 # ---------------------------------------------------------------------------
 # 4. Stages.
@@ -71,6 +71,20 @@ run_xp8_learn() {
   echo "== saved $(dirname "$WORK")/$name.zip"
 }
 
+run_xp9() {  # $1 = A | B | C: the xp9 pilot stages (CIFAR-10, ConvNet)
+  local args=(--stage "$1") out=results/xp9/pilot name=xp9_pilot_$1
+  if [ "$1" = "C" ]; then
+    if [ -z "${XP9_SIGMA:-}" ]; then echo "stage C needs XP9_SIGMA=<sigma chosen from stage B>" >&2; exit 1; fi
+    args+=(--sigma "$XP9_SIGMA")
+  fi
+  if [ "${CPC_SMOKE:-0}" = "1" ]; then args+=(--smoke); out=results/xp9/pilot_smoke; name=xp9_pilot_$1_smoke; fi
+  echo "== xp9 pilot stage $1"
+  "$PY" -u pilot9.py "${args[@]}" --jobs "$JOBS"
+  "$PY" -u analyze_pilot9.py --dir "$out" || echo "(analysis incomplete: run it again once every stage is done)"
+  (cd "$WORK" && rm -f "$WORK/../$name.zip" && zip -qr "$WORK/../$name.zip" "$out")
+  echo "== saved $(dirname "$WORK")/$name.zip"
+}
+
 SECONDS=0
 case "$STAGE" in
   xp6_eval) run_xp6_eval ;;
@@ -81,5 +95,8 @@ case "$STAGE" in
   xp8_1) run_xp8 1 ;;
   xp8_2) run_xp8 2 ;;
   xp8_learn) run_xp8_learn ;;
+  xp9_A) run_xp9 A ;;
+  xp9_B) run_xp9 B ;;
+  xp9_C) run_xp9 C ;;
 esac
 echo "== done in $((SECONDS / 60)) min"
