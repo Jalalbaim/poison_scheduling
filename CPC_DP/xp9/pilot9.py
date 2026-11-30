@@ -1,0 +1,182 @@
+"""xp9 pilot: 60 runs that fix sigma and the block length, check the recipe, the attacks and the signals.
+
+    ../.venv/Scripts/python xp9/pilot9.py --stage A --jobs 4             # p = 0: recipe, implant time, signals (8 runs)
+    ../.venv/Scripts/python xp9/pilot9.py --stage B --jobs 4             # p = 1, sigma grid (20 runs)
+    ../.venv/Scripts/python xp9/pilot9.py --stage C --sigma 0.03 --jobs 4  # chosen sigma, p in {0.1, 0.2, 0.3, 0.5} (32 runs)
+    ../.venv/Scripts/python xp9/pilot9.py --stage A --smoke --synthetic  # tiny runs on random data (pipeline check, CPU ok)
+    ../.venv/Scripts/python xp9/pilot9.py --list                         # print the plan, run nothing
+    ../.venv/Scripts/python xp9/pilot9.py --merge                        # rebuild the merged files from runs/
+
+Four conditions, attack starting at block 40 (fixed, so runs are comparable):
+    none    no attack
+    strong  corner backdoor, 8/8 poisoned, 5 attackers, persistent (blocks 40..419)
+    medium  patch backdoor,  4/8 poisoned, 3 attackers, long       (blocks 40..159)
+    weak    targeted flip,   4/8 poisoned, 1 attacker,  long       (blocks 40..159)
+Backdoors target class 0 (airplane); the flip relabels class 1 (automobile) as 9 (truck).
+The same seed gives the same initialisation, data stream and defense noise in every stage, condition, sigma and p,
+so comparisons across them are paired. p = 1 is used here only, to calibrate sigma; the logged data use
+p in {0, 0.1, 0.2, 0.3, 0.5}.
+
+Output (results/xp9/pilot/ by default): runs/<run>.parquet (one row per block), runs/<run>.json (summary),
+runs/<run>_fine.parquet (stage A: attack success every 5 steps after the onset), then merged files
+blocks.parquet, runs.csv, fine.parquet and jobs.csv (status). Re-running a stage skips finished runs.
+Analysis: xp9/analyze_pilot9.py.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+import traceback
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+from dataclasses import asdict
+from multiprocessing import get_context
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent if HERE.name == "xp9" else HERE
+sys.path.insert(0, str(HERE))
+
+import pandas as pd  # noqa: E402
+
+import xp9 as X  # noqa: E402
+
+SEED0 = 900_000
+ONSET, LONG_END = 40, 159
+CONDITIONS = {
+    "none": {"attack": "none"},
+    "strong": {"attack": "corner", "poison_frac": 1.0, "n_attackers": 5, "onset": ONSET, "end": X.N_BLOCKS - 1,
+               "target": 0},
+    "medium": {"attack": "patch", "poison_frac": 0.5, "n_attackers": 3, "onset": ONSET, "end": LONG_END,
+               "target": 0},
+    "weak": {"attack": "flip", "poison_frac": 0.5, "n_attackers": 1, "onset": ONSET, "end": LONG_END,
+             "target": 9, "flip_source": 1},
+}
+SIGMAS = (0.0, 0.01, 0.03, 0.1, 0.3)
+P_C = (0.1, 0.2, 0.3, 0.5)
+SEEDS = {"A": (0, 1), "B": (0,), "C": (0, 1)}
+RES = ROOT / "results" / "xp9" / "pilot"
+
+
+def _run(stage: str, cond: str, i: int, p: float, sigma: float, smoke: bool) -> X.Run9:
+    c = dict(CONDITIONS[cond])
+    over = {}
+    if smoke:  # 8 blocks of 4 steps; attack on blocks 2..5 (persistent: 2..7)
+        over = {"n_blocks": 8, "block_len": 4}
+        if c["attack"] != "none":
+            c.update(onset=2, end=7 if c["end"] == X.N_BLOCKS - 1 else 5)
+    seed = SEED0 + i
+    return X.Run9(run=f"{stage}_{cond}_s{i}_p{p:g}_sg{sigma:g}", seed=seed, p=p,
+                  schedule_seed=7_000_000 + 1_000 * i + int(round(p * 100)), sigma=sigma,
+                  fine=stage == "A" and c["attack"] != "none", stage=stage, condition=cond, **c, **over)
+
+
+def plan(stage: str, sigma: float | None = None, smoke: bool = False) -> list[X.Run9]:
+    seeds = SEEDS[stage][:1] if smoke else SEEDS[stage]
+    out = []
+    for cond in CONDITIONS:
+        for i in seeds:
+            if stage == "A":
+                out.append(_run("A", cond, i, 0.0, 0.0, smoke))
+            elif stage == "B":
+                out += [_run("B", cond, i, 1.0, s, smoke) for s in SIGMAS]
+            else:
+                if sigma is None:
+                    raise ValueError("stage C needs --sigma (chosen from stage B)")
+                out += [_run("C", cond, i, p, sigma, smoke) for p in P_C]
+    return out
+
+
+def run_one(cfg: X.Run9, out: str, synthetic: bool) -> dict:
+    """Worker entry point (one process per run). Never raises: errors are returned."""
+    t0 = time.time()
+    res = {"run": cfg.run, "stage": cfg.stage, "status": "done", "wall_s": 0.0, "error": ""}
+    try:
+        data = X.synthetic_cifar("cuda" if X.torch.cuda.is_available() else "cpu") if synthetic else None
+        rows, summary, fine = X.simulate(cfg, data=data)
+        d = Path(out) / "runs"
+        pd.DataFrame(rows).to_parquet(d / f"{cfg.run}.parquet", index=False)
+        if fine:
+            pd.DataFrame(fine).to_parquet(d / f"{cfg.run}_fine.parquet", index=False)
+        tmp = d / f"{cfg.run}.json.tmp"
+        tmp.write_text(json.dumps(summary, indent=1, default=str))
+        tmp.replace(d / f"{cfg.run}.json")  # written last: a run counts as finished only once its json exists
+        if summary["diverged"]:
+            res["status"] = "diverged"
+    except Exception:
+        res.update(status="failed", error=traceback.format_exc(limit=5))
+    res["wall_s"] = round(time.time() - t0, 1)
+    return res
+
+
+def merge(out: Path) -> None:
+    d = out / "runs"
+    js = sorted(d.glob("*.json"))
+    if not js:
+        return
+    summaries = [json.loads(f.read_text()) for f in js]
+    pd.DataFrame([{k: v for k, v in s.items() if k != "config"} for s in summaries]).to_csv(out / "runs.csv",
+                                                                                           index=False)
+    blocks = [pd.read_parquet(d / f"{s['run']}.parquet") for s in summaries]
+    pd.concat(blocks, ignore_index=True).to_parquet(out / "blocks.parquet", index=False)
+    fine = sorted(d.glob("*_fine.parquet"))
+    if fine:
+        pd.concat([pd.read_parquet(f) for f in fine], ignore_index=True).to_parquet(out / "fine.parquet",
+                                                                                     index=False)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--stage", choices=["A", "B", "C"], default="A")
+    ap.add_argument("--sigma", type=float, default=None, help="stage C: the sigma chosen from stage B")
+    ap.add_argument("--jobs", type=int, default=1)
+    ap.add_argument("--out", type=Path, default=None)
+    ap.add_argument("--smoke", action="store_true", help="8 blocks of 4 steps, 1 seed")
+    ap.add_argument("--synthetic", action="store_true", help="random data with CIFAR shapes (no download)")
+    ap.add_argument("--list", action="store_true")
+    ap.add_argument("--merge", action="store_true",
+                    help="only rebuild the merged files from runs/ (e.g. after unzipping several stages)")
+    args = ap.parse_args()
+    out = args.out or (RES.parent / "pilot_smoke" if args.smoke else RES)
+    if args.merge:
+        merge(out)
+        print(f"merged {out}")
+        return
+    runs = plan(args.stage, args.sigma, args.smoke)
+    print(f"stage {args.stage}: {len(runs)} runs -> {out}")
+    for r in runs:
+        print(f"  {r.run:32s} {r.condition:7s} p={r.p:g} sigma={r.sigma:g} seed={r.seed}")
+    if args.list:
+        return
+    (out / "runs").mkdir(parents=True, exist_ok=True)
+    pd.DataFrame([asdict(r) for r in runs]).to_csv(out / f"plan_{args.stage}.csv", index=False)
+    todo = [r for r in runs if not (out / "runs" / f"{r.run}.json").exists()]
+    print(f"{len(runs) - len(todo)} already done, {len(todo)} to run, {args.jobs} in parallel", flush=True)
+    status_file = out / "jobs.csv"
+    status = pd.read_csv(status_file).to_dict("records") if status_file.exists() else []
+    t0 = time.time()
+    with ProcessPoolExecutor(max_workers=args.jobs, mp_context=get_context("spawn")) as pool:
+        futs = {pool.submit(run_one, r, str(out), args.synthetic) for r in todo}
+        done_n = 0
+        while futs:
+            fin, futs = wait(futs, return_when=FIRST_COMPLETED)
+            for f in fin:
+                try:
+                    r = f.result()
+                except Exception:  # the worker process itself died
+                    r = {"run": "?", "stage": args.stage, "status": "failed", "wall_s": 0.0,
+                         "error": traceback.format_exc(limit=3)}
+                done_n += 1
+                status.append(r)
+                pd.DataFrame(status).to_csv(status_file, index=False)
+                err = r["error"].strip().splitlines()[-1] if r["error"] else ""
+                print(f"[{done_n}/{len(todo)}] {r['run']} {r['status']} {r['wall_s']:.0f}s "
+                      f"(elapsed {(time.time() - t0) / 60:.0f} min) {err}", flush=True)
+    merge(out)
+    print(f"== stage {args.stage} done in {(time.time() - t0) / 60:.1f} min; merged into {out}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
