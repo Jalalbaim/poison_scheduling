@@ -15,6 +15,7 @@ import torch
 
 HERE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(HERE / "xp9" if (HERE / "xp9").is_dir() else HERE))  # local: CPC_DP/xp9/; Kaggle: flat
+import data9 as D  # noqa: E402
 import pilot9 as P  # noqa: E402
 import xp9 as X  # noqa: E402
 
@@ -182,3 +183,75 @@ def test_pilot_smoke_end_to_end(tmp_path):
     P.merge(tmp_path)
     assert len(pd.read_parquet(tmp_path / "blocks.parquet")) == 8
     assert len(pd.read_csv(tmp_path / "runs.csv")) == 1 and (tmp_path / "fine.parquet").exists()
+
+
+# ----------------------------------------------------------------------------- ground-truth plans
+def test_plan_schedules():
+    base = cfg(p=0.5, n_blocks=40)
+    w = base.schedule()
+    on, off, on30 = (replace(base, plan=pl, plan_start=7).schedule() for pl in ("on", "off", "on30"))
+    assert on[:7] == off[:7] == on30[:7] == w[:7]  # the logged schedule before the plan
+    assert on[7:] == [1] * 33 and off[7:] == [0] * 33 and on30[7:] == [1] * 30 + [0] * 3
+    for bad in ({"plan": "on", "plan_start": 0}, {"plan": "on", "plan_start": 40}, {"plan": "x", "plan_start": 3},
+                {"plan_start": 3}):
+        with pytest.raises(ValueError):
+            replace(base, **bad)
+
+
+def test_ground_truth_run_equals_logged_run_before_the_plan():
+    """Same seed, same schedule before b0: every column is identical before b0; the plan applies from b0."""
+    logged = cfg(**ATK, p=0.5)
+    gt = replace(logged, plan="on", plan_start=3)
+    a, b = run(logged), run(gt)
+    cols = X.INPUTS + ["W", "W_prev", "y_clean_acc", "y_clean_loss", "y_atk", "prop"]
+    pd.testing.assert_frame_equal(a.loc[:2, cols], b.loc[:2, cols])
+    assert b.W.tolist()[3:] == [1, 1, 1] and b.prop.iloc[3:].isna().all()
+    pd.testing.assert_frame_equal(a.loc[:3, X.INPUTS], b.loc[:3, X.INPUTS])  # row b0's X precedes W_b0
+
+
+# ----------------------------------------------------------------------------- full data plan
+def test_data_plan():
+    man, runs = D.plan(0.03)
+    log = [r for r in runs if r.stage == "logged"]
+    gt = [r for r in runs if r.stage == "gt"]
+    assert (len(man), len(log), len(gt), len(runs)) == (144, 720, 132, 852)
+    assert len({r.run for r in runs}) == 852
+    assert man.split.value_counts().to_dict() == {"train": 72, "val": 36, "test": 36}
+    assert (man[man.attack != "none"].groupby("config").size() == 4).all() and man.config.nunique() == 25
+    att = man[man.attack != "none"]
+    assert set(att.n_attackers) == {1, 3, 5} and (att.flip_source != att.target).all()
+    assert ((att.onset >= 5) & (att.end <= X.N_BLOCKS - 1) & (att.onset <= att.end)).all()
+    short = att[att.duration == "short"]
+    assert ((short.end - short.onset) == 29).all() and (att[att.duration == "persistent"].end == 419).all()
+    # every setup at every p, sharing seed and attack; schedules differ across p
+    by = pd.DataFrame([{"seed": r.seed, "p": r.p, "onset": r.onset, "target": r.target, "ss": r.schedule_seed}
+                       for r in log])
+    assert all(sorted(g) == list(D.P_LOG) for g in by.groupby("seed").p.apply(list))
+    assert (by.groupby("seed")[["onset", "target"]].nunique() == 1).all().all() and by.ss.nunique() == 720
+    # ground truth: test setups only; always on, or the p = 0.2 logged run's schedule then a plan
+    test_seeds = set(man[man.split == "test"].seed)
+    assert {r.seed for r in gt} == test_seeds
+    assert sum(r.p == 1.0 and not r.plan for r in gt) == 36
+    planned = [r for r in gt if r.plan]
+    assert len(planned) == 96 and all(r.p == D.GT_BASE_P for r in planned)
+    twin = {(r.seed, r.p): r for r in log}
+    for r in planned:
+        lg = twin[(r.seed, r.p)]
+        assert r.schedule_seed == lg.schedule_seed and r.schedule()[:r.plan_start] == lg.schedule()[:r.plan_start]
+        if r.attack != "none":
+            assert r.plan_start == r.onset
+    # parts: disjoint and complete
+    parts = [runs[k::3] for k in range(3)]
+    assert sum(len(p) for p in parts) == 852 and len({r.run for p in parts for r in p}) == 852
+
+
+def test_data_smoke_end_to_end(tmp_path):
+    man, runs = D.plan(0.03, smoke=True)
+    assert len(man) == 4 and len(runs) == 4 * 5 + 4 + 3 * 3 + 2
+    (tmp_path / "runs").mkdir()
+    for r in (runs[0], next(r for r in runs if r.plan == "on30")):
+        res = P.run_one(r, str(tmp_path), synthetic=True)
+        assert res["status"] == "done", res["error"]
+    P.merge(tmp_path)
+    s = pd.read_csv(tmp_path / "runs.csv")
+    assert len(s) == 2 and set(s.stage) == {"logged", "gt"}

@@ -85,6 +85,19 @@ run_xp9() {  # $1 = A | B | C: the xp9 pilot stages (CIFAR-10, ConvNet)
   echo "== saved $(dirname "$WORK")/$name.zip"
 }
 
+run_xp9_data() {  # the full xp9 data, one part per session
+  if [ -z "${XP9_SIGMA:-}" ]; then echo "xp9_data needs XP9_SIGMA=<sigma chosen by the pilot>" >&2; exit 1; fi
+  local part=${XP9_PART:-1} parts=${XP9_PARTS:-1} out=results/xp9/data
+  local args=(--sigma "$XP9_SIGMA" --part "$part" --parts "$parts" --max-hours "${XP9_HOURS:-11}")
+  local name=xp9_data_part${part}of${parts}
+  if [ "${CPC_SMOKE:-0}" = "1" ]; then args+=(--smoke); out=results/xp9/data_smoke; name=xp9_data_smoke; fi
+  echo "== xp9 data, part $part of $parts, sigma $XP9_SIGMA"
+  "$PY" -u data9.py "${args[@]}" --jobs "$JOBS"
+  # blocks.parquet is left out (rebuilt locally with data9.py --merge from runs/)
+  (cd "$WORK" && rm -f "$WORK/../$name.zip" && zip -qr "$WORK/../$name.zip" "$out" -x "*/blocks.parquet")
+  echo "== saved $(dirname "$WORK")/$name.zip"
+}
+
 SECONDS=0
 case "$STAGE" in
   xp6_eval) run_xp6_eval ;;
@@ -98,5 +111,6 @@ case "$STAGE" in
   xp9_A) run_xp9 A ;;
   xp9_B) run_xp9 B ;;
   xp9_C) run_xp9 C ;;
+  xp9_data) run_xp9_data ;;
 esac
 echo "== done in $((SECONDS / 60)) min"

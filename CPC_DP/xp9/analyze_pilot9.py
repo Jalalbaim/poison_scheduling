@@ -103,8 +103,15 @@ def main() -> None:
         t[("pass", "")] = ok
         passing = sorted(ok[ok].index)
         chosen = passing[0] if passing else None
-        section("2. Sigma (always defended, p = 1)", bool(passing), t.round(3),
-                f"passing sigma: {passing or 'none'}; proposed: {chosen}")
+        note = f"passing sigma: {passing or 'none'}; proposed: {chosen}"
+        if not passing:  # the defense is fixed (clip + noise): still propose the best trade-off
+            fair = strong[(cost <= COST_MAX) & (div == 0)].dropna()
+            if len(fair):
+                best = float(fair.idxmin())
+                note += (f"\n\nno sigma meets every target; best trade-off (accuracy cost <= {COST_MAX}, no "
+                         f"divergence, lowest strong-attack success): sigma = {best:g} (strong attack "
+                         f"{fair[best]:.3f}, cost {cost[best]:.3f})")
+        section("2. Sigma (always defended, p = 1)", bool(passing), t.round(3), note)
     else:
         section("2. Sigma (always defended, p = 1)", None, note="stage B not run yet")
 

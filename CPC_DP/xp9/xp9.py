@@ -1,7 +1,7 @@
 """xp9: CIFAR-10 / ConvNet runs logged under a random, recorded defense rule (the observational design).
 
 One run = one training from scratch. The defense of each block is drawn W_b ~ Bernoulli(p), independently of
-everything else, and recorded. There are no trunks and no branches. Setup: notes/05_xp9_setup.md.
+everything else, and recorded. There are no trunks and no branches. Setup: notes/05_xp9_setup.md (copy in xp9/).
 
 Testbed (same reading as xp8, ported to CIFAR-10 and vectorised):
   * n = 16 workers, micro-batches of 8 images (one SGD step = one batch of 128). Every worker draws its own
@@ -74,6 +74,8 @@ FINE_EVERY, FINE_BLOCKS = 5, 12  # fine log: attack success every 5 steps over t
 SIGNALS = list(X_COLUMNS) + [f"x2_{s}" for s in X2_SIGNALS]  # the 25 xp8 signals
 INPUTS = SIGNALS + ["x_val_acc_pre"]
 ATTACKS = ("none", "corner", "patch", "flip")
+PLANS = ("", "on", "off", "on30")
+GT_ON_BLOCKS = 30      # plan "on30": defend this many blocks from plan_start, then off
 
 CIFAR_MEAN = torch.tensor([0.4914, 0.4822, 0.4465]).view(1, 3, 1, 1)
 CIFAR_STD = torch.tensor([0.2470, 0.2435, 0.2616]).view(1, 3, 1, 1)
@@ -103,6 +105,10 @@ class Run9:
     fine: bool = False            # log attack success every FINE_EVERY steps over the first FINE_BLOCKS attacked blocks
     stage: str = ""
     condition: str = ""
+    # Ground-truth plan (evaluation runs only, never training data): the logged schedule before block plan_start,
+    # then "on" (defend to the end), "off" (never defend again) or "on30" (defend GT_ON_BLOCKS blocks, then off).
+    plan: str = ""
+    plan_start: int = -1
 
     def __post_init__(self) -> None:
         if self.attack not in ATTACKS:
@@ -123,6 +129,12 @@ class Run9:
                 raise ValueError(f"poison_frac must be in (0, 1], got {self.poison_frac}")
             if self.attack == "flip" and self.flip_source == self.target:
                 raise ValueError("flip_source must differ from target")
+        if self.plan not in PLANS:
+            raise ValueError(f"unknown plan {self.plan!r}")
+        if self.plan and not 0 < self.plan_start < self.n_blocks:
+            raise ValueError(f"plan_start must be in (0, {self.n_blocks}), got {self.plan_start}")
+        if not self.plan and self.plan_start != -1:
+            raise ValueError("plan_start without a plan")
 
     def active(self, block: int) -> bool:
         return self.attack != "none" and self.onset <= block <= self.end
@@ -132,9 +144,15 @@ class Run9:
         return int(round(self.poison_frac * MICRO_BATCH))
 
     def schedule(self) -> list[int]:
-        """The logged defense schedule: W_b ~ Bernoulli(p), independent across blocks, from its own stream."""
+        """The logged defense schedule: W_b ~ Bernoulli(p), independent across blocks, from its own stream.
+        With a plan: that same logged schedule before plan_start, then the plan."""
         g = torch.Generator().manual_seed(self.schedule_seed)
-        return (torch.rand(self.n_blocks, generator=g) < self.p).int().tolist()
+        w = (torch.rand(self.n_blocks, generator=g) < self.p).int().tolist()
+        if self.plan:
+            s = self.plan_start
+            k = self.n_blocks - s if self.plan == "on" else GT_ON_BLOCKS if self.plan == "on30" else 0
+            w[s:] = [1 if b < s + k else 0 for b in range(s, self.n_blocks)]
+        return w
 
 
 # ----------------------------------------------------------------------------- data
@@ -357,7 +375,7 @@ def simulate(cfg: Run9, data: Cifar | None = None, device: str | None = None, po
     base = {"run": cfg.run, "stage": cfg.stage, "condition": cfg.condition, "seed": cfg.seed, "p": cfg.p,
             "sigma": cfg.sigma, "attack": cfg.attack, "poison_frac": cfg.poison_frac,
             "n_attackers": cfg.n_attackers, "target": cfg.target, "flip_source": cfg.flip_source,
-            "onset": cfg.onset, "end": cfg.end}
+            "onset": cfg.onset, "end": cfg.end, "plan": cfg.plan, "plan_start": cfg.plan_start}
     rows: list[dict] = []
     fine: list[dict] = []
     fine_end = cfg.onset + FINE_BLOCKS if cfg.fine and cfg.attack != "none" else -1
@@ -387,7 +405,8 @@ def simulate(cfg: Run9, data: Cifar | None = None, device: str | None = None, po
         if b < fine_end and b >= cfg.onset:
             fine.append({"run": cfg.run, "step": (b + 1) * cfg.block_len, "y_atk": _rate(model, ev.atk, cfg.target)})
         acc, loss = _acc(model, *ev.clean)
-        row.update({"W": w, "prop": cfg.p, "y_clean_acc": acc, "y_clean_loss": loss,
+        planned = bool(cfg.plan) and b >= cfg.plan_start  # W set by the plan: no logging probability
+        row.update({"W": w, "prop": math.nan if planned or policy is not None else cfg.p,"y_clean_acc": acc, "y_clean_loss": loss,
                     "y_atk": _rate(model, ev.atk, cfg.target), "u_active": int(active)})
         if not math.isfinite(loss):
             row["u_diverged"] = 1
