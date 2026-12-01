@@ -255,3 +255,34 @@ def test_data_smoke_end_to_end(tmp_path):
     P.merge(tmp_path)
     s = pd.read_csv(tmp_path / "runs.csv")
     assert len(s) == 2 and set(s.stage) == {"logged", "gt"}
+
+
+# ----------------------------------------------------------------------------- Krum comparison, pilot 2
+def test_aggregate_krum():
+    g = torch.randn(16, 50, generator=torch.Generator().manual_seed(0))
+    g[13:] += 10.0  # 3 outliers
+    noise = torch.randn(50)
+    out = X.aggregate(g, 1, 1.0, 0.5, noise, "krum")
+    hit = [i for i in range(16) if torch.equal(out, g[i])]
+    assert len(hit) == 1 and hit[0] < 13  # one honest worker's gradient, no noise added
+    assert torch.equal(X.aggregate(g, 0, 1.0, 0.5, noise, "krum"), g.mean(0))
+    with pytest.raises(ValueError):
+        cfg(defense="median")
+
+
+def test_krum_run():
+    r = run(cfg(**ATK, defense="krum", p=1.0))
+    assert (r.W == 1).all() and (r.defense == "krum").all() and np.isfinite(r.y_clean_acc).all()
+    assert not np.allclose(r.y_clean_acc, run(cfg(**ATK, p=1.0)).y_clean_acc)
+
+
+def test_pilot_plan_d():
+    D = P.plan("D")
+    assert len(D) == 17 and len({r.run for r in D}) == 17
+    assert not {r.run for r in D} & {r.run for r in P.plan("A") + P.plan("B")}
+    assert sum(r.defense == "krum" for r in D) == 5 and all(r.p == 1 for r in D if r.defense == "krum")
+    off = [r for r in D if r.p == 0]
+    assert {r.condition for r in off} == set(P.WEAKER) and all(r.fine for r in off)
+    assert all(r.n_attackers == 1 and r.end == X.N_BLOCKS - 1 for r in D if r.condition in P.WEAKER)
+    assert [r.k_poisoned for r in off] == [1, 2, 2]
+    assert {r.seed for r in D} == {P.SEED0}

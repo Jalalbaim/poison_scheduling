@@ -54,6 +54,7 @@ if (ROOT.parent / "GRU_mnist" / "poison_testbed").exists():  # local layout; on 
     sys.path.insert(0, str(ROOT.parent / "GRU_mnist"))
 sys.path.insert(0, str(ROOT))
 
+from krum.primitives.aggregators.krum import Krum  # noqa: E402
 from poison_testbed.signals import X2_SIGNALS, X_COLUMNS, SignalTrackerV2, round_signals  # noqa: E402
 
 # ----------------------------------------------------------------------------- constants
@@ -75,6 +76,7 @@ SIGNALS = list(X_COLUMNS) + [f"x2_{s}" for s in X2_SIGNALS]  # the 25 xp8 signal
 INPUTS = SIGNALS + ["x_val_acc_pre"]
 ATTACKS = ("none", "corner", "patch", "flip")
 PLANS = ("", "on", "off", "on30")
+DEFENSES = ("clipnoise", "krum")  # what W = 1 means: main setting, and the robust-aggregation comparison
 GT_ON_BLOCKS = 30      # plan "on30": defend this many blocks from plan_start, then off
 
 CIFAR_MEAN = torch.tensor([0.4914, 0.4822, 0.4465]).view(1, 3, 1, 1)
@@ -109,6 +111,7 @@ class Run9:
     # then "on" (defend to the end), "off" (never defend again) or "on30" (defend GT_ON_BLOCKS blocks, then off).
     plan: str = ""
     plan_start: int = -1
+    defense: str = "clipnoise"    # what W = 1 means (DEFENSES)
 
     def __post_init__(self) -> None:
         if self.attack not in ATTACKS:
@@ -129,6 +132,8 @@ class Run9:
                 raise ValueError(f"poison_frac must be in (0, 1], got {self.poison_frac}")
             if self.attack == "flip" and self.flip_source == self.target:
                 raise ValueError("flip_source must differ from target")
+        if self.defense not in DEFENSES:
+            raise ValueError(f"unknown defense {self.defense!r}")
         if self.plan not in PLANS:
             raise ValueError(f"unknown plan {self.plan!r}")
         if self.plan and not 0 < self.plan_start < self.n_blocks:
@@ -293,11 +298,15 @@ class FlatModel:
 
 
 # ----------------------------------------------------------------------------- defense
-def aggregate(grads: torch.Tensor, defend: int, C: float, sigma: float, noise: torch.Tensor) -> torch.Tensor:
-    """W = 0: mean of the worker gradients. W = 1: clip each to norm C, average, add noise * sigma * C / n."""
+def aggregate(grads: torch.Tensor, defend: int, C: float, sigma: float, noise: torch.Tensor,
+              defense: str = "clipnoise") -> torch.Tensor:
+    """W = 0: mean of the worker gradients. W = 1, clipnoise: clip each to norm C, average, add noise * sigma * C / n.
+    W = 1, krum: the krum library's Krum with f = F_ASSUMED (one worker's gradient; the noise is not used)."""
     if not defend:
         return grads.mean(0)
     n = grads.shape[0]
+    if defense == "krum":
+        return Krum.aggregate(grads, n=n, f=F_ASSUMED)
     scale = (C / grads.norm(dim=1, keepdim=True).clamp_min(1e-12)).clamp(max=1.0)
     return (grads * scale).mean(0) + noise * (sigma * C / n)
 
@@ -368,14 +377,14 @@ def simulate(cfg: Run9, data: Cifar | None = None, device: str | None = None, po
     def update(grads: torch.Tensor, w: int) -> None:
         noise = torch.randn(model.d, generator=noise_gen, device=dev)  # drawn at every step (common numbers)
         with torch.no_grad():
-            g = aggregate(grads, w, C_CLIP, cfg.sigma, noise) + WEIGHT_DECAY * model.theta
+            g = aggregate(grads, w, C_CLIP, cfg.sigma, noise, cfg.defense) + WEIGHT_DECAY * model.theta
             momentum.mul_(MOMENTUM).add_(g)
             model.theta.add_(momentum, alpha=-LR)
 
     base = {"run": cfg.run, "stage": cfg.stage, "condition": cfg.condition, "seed": cfg.seed, "p": cfg.p,
             "sigma": cfg.sigma, "attack": cfg.attack, "poison_frac": cfg.poison_frac,
             "n_attackers": cfg.n_attackers, "target": cfg.target, "flip_source": cfg.flip_source,
-            "onset": cfg.onset, "end": cfg.end, "plan": cfg.plan, "plan_start": cfg.plan_start}
+            "onset": cfg.onset, "end": cfg.end, "plan": cfg.plan, "plan_start": cfg.plan_start, "defense": cfg.defense}
     rows: list[dict] = []
     fine: list[dict] = []
     fine_end = cfg.onset + FINE_BLOCKS if cfg.fine and cfg.attack != "none" else -1

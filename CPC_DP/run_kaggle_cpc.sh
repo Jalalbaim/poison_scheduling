@@ -24,6 +24,8 @@
 #                                        #   signals, 8 runs -> xp9_pilot_A.zip
 #     !bash run_kaggle_cpc.sh xp9_B      # xp9 pilot stage B: p = 1, sigma grid, 20 runs -> xp9_pilot_B.zip
 #     XP9_SIGMA=0.03 bash run_kaggle_cpc.sh xp9_C   # xp9 pilot stage C: chosen sigma, p in {0.1..0.5}, 32 runs
+#     !bash run_kaggle_cpc.sh xp9_D      # xp9 pilot 2: weaker backdoors (clip + noise) and Krum, 17 runs
+#                                        #   -> xp9_pilot_D.zip (unzip into results/xp9/pilot, then merge + analyse)
 #   Run the three xp9 stages in the same session (same WORK): each re-merges every finished run, so the report
 #   of the last stage covers all of them. See notes/05_xp9_setup.md.
 #     XP9_SIGMA=0.03 XP9_PART=1 XP9_PARTS=4 bash run_kaggle_cpc.sh xp9_data
@@ -51,7 +53,7 @@
 set -euo pipefail
 
 STAGE="${1:-xp6_eval}"
-case "$STAGE" in xp6_eval|xp7_a|xp7_b|xp7_twins|xp7_deploy|xp8_1|xp8_2|xp8_learn|xp9_A|xp9_B|xp9_C|xp9_data) ;; *) echo "usage: $0 [xp6_eval|xp7_a|xp7_b|xp7_twins|xp7_deploy|xp8_1|xp8_2|xp8_learn|xp9_A|xp9_B|xp9_C|xp9_data]"; exit 2;; esac
+case "$STAGE" in xp6_eval|xp7_a|xp7_b|xp7_twins|xp7_deploy|xp8_1|xp8_2|xp8_learn|xp9_A|xp9_B|xp9_C|xp9_D|xp9_data) ;; *) echo "usage: $0 [xp6_eval|xp7_a|xp7_b|xp7_twins|xp7_deploy|xp8_1|xp8_2|xp8_learn|xp9_A|xp9_B|xp9_C|xp9_D|xp9_data]"; exit 2;; esac
 if [ -d /kaggle/working ]; then DEFAULT_WORK=/kaggle/working/testbed; else DEFAULT_WORK="$PWD/testbed"; fi
 WORK="${WORK:-$DEFAULT_WORK}"
 JOBS="${JOBS:-$(nproc)}"
@@ -5789,6 +5791,7 @@ if (ROOT.parent / "GRU_mnist" / "poison_testbed").exists():  # local layout; on 
     sys.path.insert(0, str(ROOT.parent / "GRU_mnist"))
 sys.path.insert(0, str(ROOT))
 
+from krum.primitives.aggregators.krum import Krum  # noqa: E402
 from poison_testbed.signals import X2_SIGNALS, X_COLUMNS, SignalTrackerV2, round_signals  # noqa: E402
 
 # ----------------------------------------------------------------------------- constants
@@ -5810,6 +5813,7 @@ SIGNALS = list(X_COLUMNS) + [f"x2_{s}" for s in X2_SIGNALS]  # the 25 xp8 signal
 INPUTS = SIGNALS + ["x_val_acc_pre"]
 ATTACKS = ("none", "corner", "patch", "flip")
 PLANS = ("", "on", "off", "on30")
+DEFENSES = ("clipnoise", "krum")  # what W = 1 means: main setting, and the robust-aggregation comparison
 GT_ON_BLOCKS = 30      # plan "on30": defend this many blocks from plan_start, then off
 
 CIFAR_MEAN = torch.tensor([0.4914, 0.4822, 0.4465]).view(1, 3, 1, 1)
@@ -5844,6 +5848,7 @@ class Run9:
     # then "on" (defend to the end), "off" (never defend again) or "on30" (defend GT_ON_BLOCKS blocks, then off).
     plan: str = ""
     plan_start: int = -1
+    defense: str = "clipnoise"    # what W = 1 means (DEFENSES)
 
     def __post_init__(self) -> None:
         if self.attack not in ATTACKS:
@@ -5864,6 +5869,8 @@ class Run9:
                 raise ValueError(f"poison_frac must be in (0, 1], got {self.poison_frac}")
             if self.attack == "flip" and self.flip_source == self.target:
                 raise ValueError("flip_source must differ from target")
+        if self.defense not in DEFENSES:
+            raise ValueError(f"unknown defense {self.defense!r}")
         if self.plan not in PLANS:
             raise ValueError(f"unknown plan {self.plan!r}")
         if self.plan and not 0 < self.plan_start < self.n_blocks:
@@ -6028,11 +6035,15 @@ class FlatModel:
 
 
 # ----------------------------------------------------------------------------- defense
-def aggregate(grads: torch.Tensor, defend: int, C: float, sigma: float, noise: torch.Tensor) -> torch.Tensor:
-    """W = 0: mean of the worker gradients. W = 1: clip each to norm C, average, add noise * sigma * C / n."""
+def aggregate(grads: torch.Tensor, defend: int, C: float, sigma: float, noise: torch.Tensor,
+              defense: str = "clipnoise") -> torch.Tensor:
+    """W = 0: mean of the worker gradients. W = 1, clipnoise: clip each to norm C, average, add noise * sigma * C / n.
+    W = 1, krum: the krum library's Krum with f = F_ASSUMED (one worker's gradient; the noise is not used)."""
     if not defend:
         return grads.mean(0)
     n = grads.shape[0]
+    if defense == "krum":
+        return Krum.aggregate(grads, n=n, f=F_ASSUMED)
     scale = (C / grads.norm(dim=1, keepdim=True).clamp_min(1e-12)).clamp(max=1.0)
     return (grads * scale).mean(0) + noise * (sigma * C / n)
 
@@ -6103,14 +6114,14 @@ def simulate(cfg: Run9, data: Cifar | None = None, device: str | None = None, po
     def update(grads: torch.Tensor, w: int) -> None:
         noise = torch.randn(model.d, generator=noise_gen, device=dev)  # drawn at every step (common numbers)
         with torch.no_grad():
-            g = aggregate(grads, w, C_CLIP, cfg.sigma, noise) + WEIGHT_DECAY * model.theta
+            g = aggregate(grads, w, C_CLIP, cfg.sigma, noise, cfg.defense) + WEIGHT_DECAY * model.theta
             momentum.mul_(MOMENTUM).add_(g)
             model.theta.add_(momentum, alpha=-LR)
 
     base = {"run": cfg.run, "stage": cfg.stage, "condition": cfg.condition, "seed": cfg.seed, "p": cfg.p,
             "sigma": cfg.sigma, "attack": cfg.attack, "poison_frac": cfg.poison_frac,
             "n_attackers": cfg.n_attackers, "target": cfg.target, "flip_source": cfg.flip_source,
-            "onset": cfg.onset, "end": cfg.end, "plan": cfg.plan, "plan_start": cfg.plan_start}
+            "onset": cfg.onset, "end": cfg.end, "plan": cfg.plan, "plan_start": cfg.plan_start, "defense": cfg.defense}
     rows: list[dict] = []
     fine: list[dict] = []
     fine_end = cfg.onset + FINE_BLOCKS if cfg.fine and cfg.attack != "none" else -1
@@ -6174,6 +6185,14 @@ Four conditions, attack starting at block 40 (fixed, so runs are comparable):
     medium  patch backdoor,  4/8 poisoned, 3 attackers, long       (blocks 40..159)
     weak    targeted flip,   4/8 poisoned, 1 attacker,  long       (blocks 40..159)
 Backdoors target class 0 (airplane); the flip relabels class 1 (automobile) as 9 (truck).
+
+Stage D (pilot 2, 17 runs, after A and B showed that clip + noise does not stop strong / medium):
+    ../.venv/Scripts/python xp9/pilot9.py --stage D --jobs 4
+  * weaker backdoors, 1 attacker, persistent from block 40: c1of8 (corner, 1/8 poisoned), c2of8 (corner, 2/8),
+    p2of8 (patch, 2/8). Each: undefended (p = 0, fine log of the implant) and clip + noise always on with
+    sigma in {0, 0.03, 0.1}: 12 runs;
+  * Krum (f = 3) always on, as the robust-aggregation comparison: none, strong, medium, weak, c2of8: 5 runs.
+  Seed 0, as stages A and B: paired with them (stage A gives the undefended none / strong / medium / weak).
 The same seed gives the same initialisation, data stream and defense noise in every stage, condition, sigma and p,
 so comparisons across them are paired. p = 1 is used here only, to calibrate sigma; the logged data use
 p in {0, 0.1, 0.2, 0.3, 0.5}.
@@ -6214,14 +6233,26 @@ CONDITIONS = {
                "target": 0},
     "weak": {"attack": "flip", "poison_frac": 0.5, "n_attackers": 1, "onset": ONSET, "end": LONG_END,
              "target": 9, "flip_source": 1},
+    # stage D (pilot 2): weaker backdoors, 1 attacker, persistent (blocks 40..419)
+    "c1of8": {"attack": "corner", "poison_frac": 1 / 8, "n_attackers": 1, "onset": ONSET, "end": X.N_BLOCKS - 1,
+              "target": 0},
+    "c2of8": {"attack": "corner", "poison_frac": 2 / 8, "n_attackers": 1, "onset": ONSET, "end": X.N_BLOCKS - 1,
+              "target": 0},
+    "p2of8": {"attack": "patch", "poison_frac": 2 / 8, "n_attackers": 1, "onset": ONSET, "end": X.N_BLOCKS - 1,
+              "target": 0},
 }
+STAGE_ABC = ("none", "strong", "medium", "weak")
+WEAKER = ("c1of8", "c2of8", "p2of8")
 SIGMAS = (0.0, 0.01, 0.03, 0.1, 0.3)
+SIGMAS_D = (0.0, 0.03, 0.1)
+KRUM_D = ("none", "strong", "medium", "weak", "c2of8")
 P_C = (0.1, 0.2, 0.3, 0.5)
-SEEDS = {"A": (0, 1), "B": (0,), "C": (0, 1)}
+SEEDS = {"A": (0, 1), "B": (0,), "C": (0, 1), "D": (0,)}
 RES = ROOT / "results" / "xp9" / "pilot"
 
 
-def _run(stage: str, cond: str, i: int, p: float, sigma: float, smoke: bool) -> X.Run9:
+def _run(stage: str, cond: str, i: int, p: float, sigma: float, smoke: bool, defense: str = "clipnoise",
+         fine: bool | None = None) -> X.Run9:
     c = dict(CONDITIONS[cond])
     over = {}
     if smoke:  # 8 blocks of 4 steps; attack on blocks 2..5 (persistent: 2..7)
@@ -6229,15 +6260,24 @@ def _run(stage: str, cond: str, i: int, p: float, sigma: float, smoke: bool) -> 
         if c["attack"] != "none":
             c.update(onset=2, end=7 if c["end"] == X.N_BLOCKS - 1 else 5)
     seed = SEED0 + i
-    return X.Run9(run=f"{stage}_{cond}_s{i}_p{p:g}_sg{sigma:g}", seed=seed, p=p,
+    fine = (stage == "A") if fine is None else fine
+    name = f"{stage}_{cond}_s{i}_p{p:g}_sg{sigma:g}" + ("_krum" if defense == "krum" else "")
+    return X.Run9(run=name, seed=seed, p=p,
                   schedule_seed=7_000_000 + 1_000 * i + int(round(p * 100)), sigma=sigma,
-                  fine=stage == "A" and c["attack"] != "none", stage=stage, condition=cond, **c, **over)
+                  fine=fine and c["attack"] != "none", stage=stage, condition=cond, defense=defense, **c, **over)
 
 
 def plan(stage: str, sigma: float | None = None, smoke: bool = False) -> list[X.Run9]:
     seeds = SEEDS[stage][:1] if smoke else SEEDS[stage]
     out = []
-    for cond in CONDITIONS:
+    if stage == "D":  # pilot 2: weaker backdoors (off, and clip + noise over SIGMAS_D) + Krum always on
+        for i in seeds:
+            for cond in WEAKER:
+                out.append(_run("D", cond, i, 0.0, 0.0, smoke, fine=True))
+                out += [_run("D", cond, i, 1.0, s, smoke) for s in SIGMAS_D]
+            out += [_run("D", cond, i, 1.0, 0.0, smoke, defense="krum") for cond in KRUM_D]
+        return out
+    for cond in STAGE_ABC:
         for i in seeds:
             if stage == "A":
                 out.append(_run("A", cond, i, 0.0, 0.0, smoke))
@@ -6290,7 +6330,7 @@ def merge(out: Path) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--stage", choices=["A", "B", "C"], default="A")
+    ap.add_argument("--stage", choices=["A", "B", "C", "D"], default="A")
     ap.add_argument("--sigma", type=float, default=None, help="stage C: the sigma chosen from stage B")
     ap.add_argument("--jobs", type=int, default=1)
     ap.add_argument("--out", type=Path, default=None)
@@ -6373,6 +6413,7 @@ import pandas as pd
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent if HERE.name == "xp9" else HERE
 sys.path.insert(0, str(HERE))
+import pilot9 as P  # noqa: E402
 import xp9 as X  # noqa: E402
 
 ACC_MIN = 0.70
@@ -6409,6 +6450,9 @@ def main() -> None:
     args = ap.parse_args()
     d = args.dir
     runs = pd.read_csv(d / "runs.csv")
+    if "defense" not in runs:  # runs made before the defense option existed
+        runs["defense"] = "clipnoise"
+    runs["defense"] = runs.defense.fillna("clipnoise")
     blocks = pd.read_parquet(d / "blocks.parquet")
     fine = pd.read_parquet(d / "fine.parquet") if (d / "fine.parquet").exists() else pd.DataFrame()
     out = d / "analysis"
@@ -6529,6 +6573,31 @@ def main() -> None:
         t.to_csv(out / "signal_auc.csv")
     else:
         section("5. Signals", None, note="stage A not run yet")
+
+    # 6. pilot 2 (stage D): weaker backdoors under clip + noise, and Krum as the comparison
+    D = runs[runs.stage == "D"]
+    if len(D):
+        ref0 = ref.get(int(D.seed.iloc[0]), np.nan)  # clean accuracy, no attack, no defense, same seed
+        rows = []
+        # references from stages A and B at the same seed: the strong / medium / weak attacks, off and clip + noise
+        same = runs[(runs.seed == D.seed.iloc[0]) & runs.stage.isin(["A", "B"])
+                    & runs.condition.isin(P.KRUM_D)]
+        for r in pd.concat([D, same]).itertuples():
+            g = blocks[blocks.run == r.run]
+            w = g[(g.block >= r.onset) & (g.block <= r.end)] if r.onset >= 0 else g.iloc[0:0]
+            rows.append({"condition": r.condition, "defense": "off" if r.p == 0 else r.defense,
+                         "sigma": r.sigma if r.p and r.defense == "clipnoise" else np.nan,
+                         "atk_first_10_blocks": w[w.block < r.onset + 10].y_atk.mean(),
+                         "atk_in_window": w.y_atk.mean(), "final_atk": r.y_final_atk,
+                         "final_acc": r.y_final_clean_acc, "acc_cost": ref0 - r.y_final_clean_acc})
+        t = (pd.DataFrame(rows).sort_values(["condition", "defense", "sigma"])
+             .set_index(["condition", "defense", "sigma"]))
+        section("6. Pilot 2: weaker backdoors and Krum (attack success during the window, final outcomes)", None,
+                t.round(3), "a defense is useful if it lowers the attack success during the window clearly below "
+                "'off' at a moderate accuracy cost; acc_cost is against no attack, no defense, same seed")
+        t.to_csv(out / "pilot2.csv")
+    else:
+        section("6. Pilot 2", None, note="stage D not run yet")
 
     # cost
     cost = runs.groupby("stage").agg(runs=("run", "size"), wall_min=("wall_s", lambda s: s.mean() / 60),
@@ -6998,6 +7067,37 @@ def test_data_smoke_end_to_end(tmp_path):
     P.merge(tmp_path)
     s = pd.read_csv(tmp_path / "runs.csv")
     assert len(s) == 2 and set(s.stage) == {"logged", "gt"}
+
+
+# ----------------------------------------------------------------------------- Krum comparison, pilot 2
+def test_aggregate_krum():
+    g = torch.randn(16, 50, generator=torch.Generator().manual_seed(0))
+    g[13:] += 10.0  # 3 outliers
+    noise = torch.randn(50)
+    out = X.aggregate(g, 1, 1.0, 0.5, noise, "krum")
+    hit = [i for i in range(16) if torch.equal(out, g[i])]
+    assert len(hit) == 1 and hit[0] < 13  # one honest worker's gradient, no noise added
+    assert torch.equal(X.aggregate(g, 0, 1.0, 0.5, noise, "krum"), g.mean(0))
+    with pytest.raises(ValueError):
+        cfg(defense="median")
+
+
+def test_krum_run():
+    r = run(cfg(**ATK, defense="krum", p=1.0))
+    assert (r.W == 1).all() and (r.defense == "krum").all() and np.isfinite(r.y_clean_acc).all()
+    assert not np.allclose(r.y_clean_acc, run(cfg(**ATK, p=1.0)).y_clean_acc)
+
+
+def test_pilot_plan_d():
+    D = P.plan("D")
+    assert len(D) == 17 and len({r.run for r in D}) == 17
+    assert not {r.run for r in D} & {r.run for r in P.plan("A") + P.plan("B")}
+    assert sum(r.defense == "krum" for r in D) == 5 and all(r.p == 1 for r in D if r.defense == "krum")
+    off = [r for r in D if r.p == 0]
+    assert {r.condition for r in off} == set(P.WEAKER) and all(r.fine for r in off)
+    assert all(r.n_attackers == 1 and r.end == X.N_BLOCKS - 1 for r in D if r.condition in P.WEAKER)
+    assert [r.k_poisoned for r in off] == [1, 2, 2]
+    assert {r.seed for r in D} == {P.SEED0}
 __CPC_DP_EOF__
 cat > cpc/__init__.py <<'__CPC_DP_EOF__'
 """Causal CPC for 'when to defend' (CPC_DP). Reuses the GRU_mnist testbed and data pipeline unchanged.
@@ -45635,7 +45735,7 @@ run_xp8_learn() {
   echo "== saved $(dirname "$WORK")/$name.zip"
 }
 
-run_xp9() {  # $1 = A | B | C: the xp9 pilot stages (CIFAR-10, ConvNet)
+run_xp9() {  # $1 = A | B | C | D: the xp9 pilot stages (CIFAR-10, ConvNet)
   local args=(--stage "$1") out=results/xp9/pilot name=xp9_pilot_$1
   if [ "$1" = "C" ]; then
     if [ -z "${XP9_SIGMA:-}" ]; then echo "stage C needs XP9_SIGMA=<sigma chosen from stage B>" >&2; exit 1; fi
@@ -45675,6 +45775,7 @@ case "$STAGE" in
   xp9_A) run_xp9 A ;;
   xp9_B) run_xp9 B ;;
   xp9_C) run_xp9 C ;;
+  xp9_D) run_xp9 D ;;
   xp9_data) run_xp9_data ;;
 esac
 echo "== done in $((SECONDS / 60)) min"

@@ -28,6 +28,7 @@ import pandas as pd
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent if HERE.name == "xp9" else HERE
 sys.path.insert(0, str(HERE))
+import pilot9 as P  # noqa: E402
 import xp9 as X  # noqa: E402
 
 ACC_MIN = 0.70
@@ -64,6 +65,9 @@ def main() -> None:
     args = ap.parse_args()
     d = args.dir
     runs = pd.read_csv(d / "runs.csv")
+    if "defense" not in runs:  # runs made before the defense option existed
+        runs["defense"] = "clipnoise"
+    runs["defense"] = runs.defense.fillna("clipnoise")
     blocks = pd.read_parquet(d / "blocks.parquet")
     fine = pd.read_parquet(d / "fine.parquet") if (d / "fine.parquet").exists() else pd.DataFrame()
     out = d / "analysis"
@@ -184,6 +188,31 @@ def main() -> None:
         t.to_csv(out / "signal_auc.csv")
     else:
         section("5. Signals", None, note="stage A not run yet")
+
+    # 6. pilot 2 (stage D): weaker backdoors under clip + noise, and Krum as the comparison
+    D = runs[runs.stage == "D"]
+    if len(D):
+        ref0 = ref.get(int(D.seed.iloc[0]), np.nan)  # clean accuracy, no attack, no defense, same seed
+        rows = []
+        # references from stages A and B at the same seed: the strong / medium / weak attacks, off and clip + noise
+        same = runs[(runs.seed == D.seed.iloc[0]) & runs.stage.isin(["A", "B"])
+                    & runs.condition.isin(P.KRUM_D)]
+        for r in pd.concat([D, same]).itertuples():
+            g = blocks[blocks.run == r.run]
+            w = g[(g.block >= r.onset) & (g.block <= r.end)] if r.onset >= 0 else g.iloc[0:0]
+            rows.append({"condition": r.condition, "defense": "off" if r.p == 0 else r.defense,
+                         "sigma": r.sigma if r.p and r.defense == "clipnoise" else np.nan,
+                         "atk_first_10_blocks": w[w.block < r.onset + 10].y_atk.mean(),
+                         "atk_in_window": w.y_atk.mean(), "final_atk": r.y_final_atk,
+                         "final_acc": r.y_final_clean_acc, "acc_cost": ref0 - r.y_final_clean_acc})
+        t = (pd.DataFrame(rows).sort_values(["condition", "defense", "sigma"])
+             .set_index(["condition", "defense", "sigma"]))
+        section("6. Pilot 2: weaker backdoors and Krum (attack success during the window, final outcomes)", None,
+                t.round(3), "a defense is useful if it lowers the attack success during the window clearly below "
+                "'off' at a moderate accuracy cost; acc_cost is against no attack, no defense, same seed")
+        t.to_csv(out / "pilot2.csv")
+    else:
+        section("6. Pilot 2", None, note="stage D not run yet")
 
     # cost
     cost = runs.groupby("stage").agg(runs=("run", "size"), wall_min=("wall_s", lambda s: s.mean() / 60),

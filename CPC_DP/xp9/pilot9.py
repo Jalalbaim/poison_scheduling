@@ -13,6 +13,14 @@ Four conditions, attack starting at block 40 (fixed, so runs are comparable):
     medium  patch backdoor,  4/8 poisoned, 3 attackers, long       (blocks 40..159)
     weak    targeted flip,   4/8 poisoned, 1 attacker,  long       (blocks 40..159)
 Backdoors target class 0 (airplane); the flip relabels class 1 (automobile) as 9 (truck).
+
+Stage D (pilot 2, 17 runs, after A and B showed that clip + noise does not stop strong / medium):
+    ../.venv/Scripts/python xp9/pilot9.py --stage D --jobs 4
+  * weaker backdoors, 1 attacker, persistent from block 40: c1of8 (corner, 1/8 poisoned), c2of8 (corner, 2/8),
+    p2of8 (patch, 2/8). Each: undefended (p = 0, fine log of the implant) and clip + noise always on with
+    sigma in {0, 0.03, 0.1}: 12 runs;
+  * Krum (f = 3) always on, as the robust-aggregation comparison: none, strong, medium, weak, c2of8: 5 runs.
+  Seed 0, as stages A and B: paired with them (stage A gives the undefended none / strong / medium / weak).
 The same seed gives the same initialisation, data stream and defense noise in every stage, condition, sigma and p,
 so comparisons across them are paired. p = 1 is used here only, to calibrate sigma; the logged data use
 p in {0, 0.1, 0.2, 0.3, 0.5}.
@@ -53,14 +61,26 @@ CONDITIONS = {
                "target": 0},
     "weak": {"attack": "flip", "poison_frac": 0.5, "n_attackers": 1, "onset": ONSET, "end": LONG_END,
              "target": 9, "flip_source": 1},
+    # stage D (pilot 2): weaker backdoors, 1 attacker, persistent (blocks 40..419)
+    "c1of8": {"attack": "corner", "poison_frac": 1 / 8, "n_attackers": 1, "onset": ONSET, "end": X.N_BLOCKS - 1,
+              "target": 0},
+    "c2of8": {"attack": "corner", "poison_frac": 2 / 8, "n_attackers": 1, "onset": ONSET, "end": X.N_BLOCKS - 1,
+              "target": 0},
+    "p2of8": {"attack": "patch", "poison_frac": 2 / 8, "n_attackers": 1, "onset": ONSET, "end": X.N_BLOCKS - 1,
+              "target": 0},
 }
+STAGE_ABC = ("none", "strong", "medium", "weak")
+WEAKER = ("c1of8", "c2of8", "p2of8")
 SIGMAS = (0.0, 0.01, 0.03, 0.1, 0.3)
+SIGMAS_D = (0.0, 0.03, 0.1)
+KRUM_D = ("none", "strong", "medium", "weak", "c2of8")
 P_C = (0.1, 0.2, 0.3, 0.5)
-SEEDS = {"A": (0, 1), "B": (0,), "C": (0, 1)}
+SEEDS = {"A": (0, 1), "B": (0,), "C": (0, 1), "D": (0,)}
 RES = ROOT / "results" / "xp9" / "pilot"
 
 
-def _run(stage: str, cond: str, i: int, p: float, sigma: float, smoke: bool) -> X.Run9:
+def _run(stage: str, cond: str, i: int, p: float, sigma: float, smoke: bool, defense: str = "clipnoise",
+         fine: bool | None = None) -> X.Run9:
     c = dict(CONDITIONS[cond])
     over = {}
     if smoke:  # 8 blocks of 4 steps; attack on blocks 2..5 (persistent: 2..7)
@@ -68,15 +88,24 @@ def _run(stage: str, cond: str, i: int, p: float, sigma: float, smoke: bool) -> 
         if c["attack"] != "none":
             c.update(onset=2, end=7 if c["end"] == X.N_BLOCKS - 1 else 5)
     seed = SEED0 + i
-    return X.Run9(run=f"{stage}_{cond}_s{i}_p{p:g}_sg{sigma:g}", seed=seed, p=p,
+    fine = (stage == "A") if fine is None else fine
+    name = f"{stage}_{cond}_s{i}_p{p:g}_sg{sigma:g}" + ("_krum" if defense == "krum" else "")
+    return X.Run9(run=name, seed=seed, p=p,
                   schedule_seed=7_000_000 + 1_000 * i + int(round(p * 100)), sigma=sigma,
-                  fine=stage == "A" and c["attack"] != "none", stage=stage, condition=cond, **c, **over)
+                  fine=fine and c["attack"] != "none", stage=stage, condition=cond, defense=defense, **c, **over)
 
 
 def plan(stage: str, sigma: float | None = None, smoke: bool = False) -> list[X.Run9]:
     seeds = SEEDS[stage][:1] if smoke else SEEDS[stage]
     out = []
-    for cond in CONDITIONS:
+    if stage == "D":  # pilot 2: weaker backdoors (off, and clip + noise over SIGMAS_D) + Krum always on
+        for i in seeds:
+            for cond in WEAKER:
+                out.append(_run("D", cond, i, 0.0, 0.0, smoke, fine=True))
+                out += [_run("D", cond, i, 1.0, s, smoke) for s in SIGMAS_D]
+            out += [_run("D", cond, i, 1.0, 0.0, smoke, defense="krum") for cond in KRUM_D]
+        return out
+    for cond in STAGE_ABC:
         for i in seeds:
             if stage == "A":
                 out.append(_run("A", cond, i, 0.0, 0.0, smoke))
@@ -129,7 +158,7 @@ def merge(out: Path) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--stage", choices=["A", "B", "C"], default="A")
+    ap.add_argument("--stage", choices=["A", "B", "C", "D"], default="A")
     ap.add_argument("--sigma", type=float, default=None, help="stage C: the sigma chosen from stage B")
     ap.add_argument("--jobs", type=int, default=1)
     ap.add_argument("--out", type=Path, default=None)

@@ -166,3 +166,54 @@ Kaggle: `XP9_SIGMA=<chosen> XP9_PART=k XP9_PARTS=N bash run_kaggle_cpc.sh xp9_da
 - The controller's decision rule (defined when Model B is trained).
 - Model B's adaptation to final outcomes (decoder targets: per-block outcomes as auxiliary, final outcomes as the
   quantity of interest).
+
+## Pilot results, stages A and B (2026-12-01; stage C not run)
+Files in `results/xp9/pilot/` (report: `analysis/report.md`).
+
+| Check | Result |
+|---|---|
+| 1. Recipe | PASS: clean accuracy 0.748 with no attack and no defense |
+| 2. σ | FAIL for every σ. The strong attack stays at 0.99 even at σ = 0.3, where accuracy drops to 0.15 |
+| 3. Block | FAIL. Backdoors (strong, medium) exceed 50% within ≤ 5 steps of the onset; the weak flip needs 115 steps or never reaches 50% |
+| 4. Rate | not run (stage C) |
+| 5. Signals | FAIL on medium. Paired test (attack run vs no-attack run, same seed, same blocks): 5 inputs ≥ 0.7 for strong, 0 for medium, 5 for weak |
+
+Why the defense does not work in this setup:
+- **Clipping binds on every worker.** Honest gradient norms are 3–10 (median 5–7) against C = 1, and almost
+  every worker is clipped, so clipping only normalises each gradient. The attackers keep their share of the
+  average: 5/16 for strong.
+- **The noise cannot stop a consistent backdoor direction.** The direction stays the same step after step while
+  the noise changes every step, so the noise averages out. Even σ = 0.3 leaves the strong attack at 0.99.
+- **During the attack window, with the defense on:** strong unchanged (0.99); medium 0.965 → 0.92 (0.85 at
+  σ = 0.3); weak 0.27 → 0.17 (σ ≤ 0.03).
+- **Defending costs nothing at small σ.** With σ ≤ 0.01 the final clean accuracy is *higher* than without the
+  defense: 0.77 vs 0.74. Normalised gradients train this ConvNet better.
+- **Long attacks fade after their window** (medium 0.98 → 0.08–0.15 by the end of the run), so with the final
+  J only persistent attacks matter.
+- **Cost:** stage B ran 20 runs in 85 min, about 4.3 min of session time per run. 852 runs ≈ 61 h, about 6
+  sessions of 11 h.
+
+## Decision after pilot 1 (2026-12-01): option 3
+- **Main setting:** clip + noise, with **weaker attacks**, the regime where this defense can help.
+- **Comparison setting:** Krum (f = 3, the library's implementation) as W = 1, with the original attacks.
+- `Run9.defense` ∈ {`clipnoise`, `krum`}. With Krum, the defense noise is still drawn at every step but not
+  added, so the random numbers stay common across settings.
+
+### Pilot 2 (stage D): 17 runs, seed 0, paired with stages A and B
+| Part | Runs |
+|---|---|
+| Weaker backdoors, 1 attacker, persistent from block 40: corner 1/8 (`c1of8`), corner 2/8 (`c2of8`), patch 2/8 (`p2of8`). Each undefended (p = 0, implant log) and clip + noise always on, σ ∈ {0, 0.03, 0.1} | 12 |
+| Krum always on: none (Krum's accuracy cost), strong, medium, weak, c2of8 | 5 |
+
+Report section 6 (`analysis/pilot2.csv`): per condition and defense, attack success in the first 10 blocks
+and over the window, final attack success, final accuracy, and the accuracy cost against no attack and no
+defense with the same seed.
+
+A defense is useful if it clearly lowers attack success during the window, compared with off, at a moderate
+accuracy cost.
+
+Kaggle: `!bash run_kaggle_cpc.sh xp9_D`, about 17 × 4.3 min ≈ 75 min. Unzip into `results/xp9/pilot/`, then run
+`pilot9.py --merge` and `analyze_pilot9.py`.
+
+**After pilot 2:** revise the 852-run plan (`data9.py`): the weaker attack list for clip + noise, the size of
+the Krum setting, and σ.
