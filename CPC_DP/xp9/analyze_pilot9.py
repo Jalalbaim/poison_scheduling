@@ -190,7 +190,10 @@ def main() -> None:
         section("5. Signals", None, note="stage A not run yet")
 
     # 6. pilot 2 (stage D): weaker backdoors under clip + noise, and Krum as the comparison
-    D = runs[runs.stage == "D"]
+    if "plan" not in runs:
+        runs["plan"] = ""
+    runs["plan"] = runs.plan.fillna("")
+    D = runs[runs.stage.isin(["D", "D3"]) & (runs.plan == "")]
     if len(D):
         ref0 = ref.get(int(D.seed.iloc[0]), np.nan)  # clean accuracy, no attack, no defense, same seed
         rows = []
@@ -203,6 +206,8 @@ def main() -> None:
             rows.append({"condition": r.condition, "defense": "off" if r.p == 0 else r.defense,
                          "sigma": r.sigma if r.p and r.defense == "clipnoise" else np.nan,
                          "atk_first_10_blocks": w[w.block < r.onset + 10].y_atk.mean(),
+                         # blocks from the onset until attack success first reaches 0.5 (NaN: never)
+                         "blocks_to_0.5": (w[w.y_atk >= 0.5].block.min() - r.onset) if len(w) else np.nan,
                          "atk_in_window": w.y_atk.mean(), "final_atk": r.y_final_atk,
                          "final_acc": r.y_final_clean_acc, "acc_cost": ref0 - r.y_final_clean_acc})
         t = (pd.DataFrame(rows).sort_values(["condition", "defense", "sigma"])
@@ -213,6 +218,24 @@ def main() -> None:
         t.to_csv(out / "pilot2.csv")
     else:
         section("6. Pilot 2", None, note="stage D not run yet")
+
+    # 7. recovery (stage D3): defended on blocks 0..RECOVER_AT-1, then off; vs always off and always defended
+    R = runs[(runs.stage == "D3") & (runs.plan == "off")]
+    if len(R):
+        s0 = int(R.seed.iloc[0])
+        refs = runs[(runs.seed == s0) & (runs.condition == "none") & (runs.plan == "")
+                    & (((runs.stage == "A") & (runs.p == 0)) | runs.defense.isin(P.MK) & (runs.p == 1))]
+        pts = [P.RECOVER_AT - 1, P.RECOVER_AT + 5, P.RECOVER_AT + 20, P.RECOVER_AT + 50, P.RECOVER_AT + 100,
+               blocks.block.max()]
+        rows = []
+        for r in pd.concat([R, refs]).itertuples():
+            g = blocks[blocks.run == r.run].set_index("block").y_clean_acc
+            lab = ("off" if r.p == 0 else r.defense) + (f" -> off at {r.plan_start}" if r.plan else " (always)")
+            rows.append({"run": lab, **{f"acc_b{b}": g.get(b, np.nan) for b in pts}})
+        t = pd.DataFrame(rows).set_index("run")
+        section("7. Recovery after switching the defense off (no attack, clean accuracy by block)", None, t.round(3),
+                "recovers if the switched-off run reaches the always-off accuracy within a few tens of blocks")
+        t.to_csv(out / "recovery.csv")
 
     # cost
     cost = runs.groupby("stage").agg(runs=("run", "size"), wall_min=("wall_s", lambda s: s.mean() / 60),

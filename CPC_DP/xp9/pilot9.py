@@ -24,6 +24,14 @@ Stage D (pilot 2, 17 runs, after A and B showed that clip + noise does not stop 
 Stage D2 (17 runs): plain Krum broke training, so: the 12 clip + noise runs of stage D again (9 had failed on a
 download race; the 3 others are repeated as a reproducibility check) + Multi-Krum (m = 7) on the 5 Krum conditions.
     ../.venv/Scripts/python xp9/pilot9.py --stage D2 --jobs 4
+Stage D3 (19 runs): Multi-Krum stopped only the strong attack (high-share poisoning), so:
+    ../.venv/Scripts/python xp9/pilot9.py --stage D3 --jobs 4
+  * heavily poisoned attacks, persistent from block 40: c8of8_1 (corner 8/8, 1 attacker), c8of8_3 (corner 8/8,
+    3 attackers), p8of8_3 (patch 8/8, 3), f8of8_3 (flip 8/8, 3), c4of8_3 (corner 4/8, 3). Each: off (p = 0),
+    Multi-Krum m = 7 and Multi-Krum m = 13 (multikrum13) always on: 15 runs;
+  * Multi-Krum m = 13 on none and strong (accuracy cost, the 5-attacker case): 2 runs;
+  * recovery: no attack, Multi-Krum (m = 7, then m = 13) on for blocks 0..199 then off ("off" plan at block
+    200): does the clean accuracy come back to the undefended level? 2 runs.
 The same seed gives the same initialisation, data stream and defense noise in every stage, condition, sigma and p,
 so comparisons across them are paired. p = 1 is used here only, to calibrate sigma; the logged data use
 p in {0, 0.1, 0.2, 0.3, 0.5}.
@@ -71,31 +79,49 @@ CONDITIONS = {
               "target": 0},
     "p2of8": {"attack": "patch", "poison_frac": 2 / 8, "n_attackers": 1, "onset": ONSET, "end": X.N_BLOCKS - 1,
               "target": 0},
+    # stage D3: heavily poisoned attacks, persistent (blocks 40..419)
+    "c8of8_1": {"attack": "corner", "poison_frac": 1.0, "n_attackers": 1, "onset": ONSET, "end": X.N_BLOCKS - 1,
+                "target": 0},
+    "c8of8_3": {"attack": "corner", "poison_frac": 1.0, "n_attackers": 3, "onset": ONSET, "end": X.N_BLOCKS - 1,
+                "target": 0},
+    "p8of8_3": {"attack": "patch", "poison_frac": 1.0, "n_attackers": 3, "onset": ONSET, "end": X.N_BLOCKS - 1,
+                "target": 0},
+    "f8of8_3": {"attack": "flip", "poison_frac": 1.0, "n_attackers": 3, "onset": ONSET, "end": X.N_BLOCKS - 1,
+                "target": 9, "flip_source": 1},
+    "c4of8_3": {"attack": "corner", "poison_frac": 0.5, "n_attackers": 3, "onset": ONSET, "end": X.N_BLOCKS - 1,
+                "target": 0},
 }
 STAGE_ABC = ("none", "strong", "medium", "weak")
 WEAKER = ("c1of8", "c2of8", "p2of8")
 SIGMAS = (0.0, 0.01, 0.03, 0.1, 0.3)
 SIGMAS_D = (0.0, 0.03, 0.1)
 KRUM_D = ("none", "strong", "medium", "weak", "c2of8")
+HEAVY = ("c8of8_1", "c8of8_3", "p8of8_3", "f8of8_3", "c4of8_3")
+MK = ("multikrum", "multikrum13")
+RECOVER_AT = 200  # stage D3 recovery runs: defended on blocks 0..199, then off
 P_C = (0.1, 0.2, 0.3, 0.5)
-SEEDS = {"A": (0, 1), "B": (0,), "C": (0, 1), "D": (0,), "D2": (0,)}
+SEEDS = {"A": (0, 1), "B": (0,), "C": (0, 1), "D": (0,), "D2": (0,), "D3": (0,)}
 RES = ROOT / "results" / "xp9" / "pilot"
 
 
 def _run(stage: str, cond: str, i: int, p: float, sigma: float, smoke: bool, defense: str = "clipnoise",
-         fine: bool | None = None) -> X.Run9:
+         fine: bool | None = None, plan: str = "", plan_start: int = -1) -> X.Run9:
     c = dict(CONDITIONS[cond])
     over = {}
     if smoke:  # 8 blocks of 4 steps; attack on blocks 2..5 (persistent: 2..7)
         over = {"n_blocks": 8, "block_len": 4}
         if c["attack"] != "none":
             c.update(onset=2, end=7 if c["end"] == X.N_BLOCKS - 1 else 5)
+        if plan:
+            plan_start = 4
     seed = SEED0 + i
     fine = (stage == "A") if fine is None else fine
-    name = f"{stage}_{cond}_s{i}_p{p:g}_sg{sigma:g}" + ("" if defense == "clipnoise" else f"_{defense}")
+    name = (f"{stage}_{cond}_s{i}_p{p:g}_sg{sigma:g}" + ("" if defense == "clipnoise" else f"_{defense}")
+            + (f"_{plan}{plan_start}" if plan else ""))
     return X.Run9(run=name, seed=seed, p=p,
                   schedule_seed=7_000_000 + 1_000 * i + int(round(p * 100)), sigma=sigma,
-                  fine=fine and c["attack"] != "none", stage=stage, condition=cond, defense=defense, **c, **over)
+                  fine=fine and c["attack"] != "none", stage=stage, condition=cond, defense=defense, plan=plan,
+                  plan_start=plan_start if plan else -1, **c, **over)
 
 
 def plan(stage: str, sigma: float | None = None, smoke: bool = False) -> list[X.Run9]:
@@ -111,6 +137,14 @@ def plan(stage: str, sigma: float | None = None, smoke: bool = False) -> list[X.
     if stage == "D2":  # stage D again with Multi-Krum: its 12 clip + noise runs (same names, stage "D") + Multi-Krum
         out = [r for r in plan("D", smoke=smoke) if r.defense == "clipnoise"]
         return out + [_run("D", cond, i, 1.0, 0.0, smoke, defense="multikrum") for i in seeds for cond in KRUM_D]
+    if stage == "D3":  # heavy poisoning: off and both Multi-Krums; m = 13 on none / strong; recovery after switch-off
+        for i in seeds:
+            for cond in HEAVY:
+                out.append(_run("D3", cond, i, 0.0, 0.0, smoke))
+                out += [_run("D3", cond, i, 1.0, 0.0, smoke, defense=d) for d in MK]
+            out += [_run("D3", cond, i, 1.0, 0.0, smoke, defense="multikrum13") for cond in ("none", "strong")]
+            out += [_run("D3", "none", i, 1.0, 0.0, smoke, defense=d, plan="off", plan_start=RECOVER_AT) for d in MK]
+        return out
     for cond in STAGE_ABC:
         for i in seeds:
             if stage == "A":
@@ -164,7 +198,7 @@ def merge(out: Path) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--stage", choices=["A", "B", "C", "D", "D2"], default="A")
+    ap.add_argument("--stage", choices=["A", "B", "C", "D", "D2", "D3"], default="A")
     ap.add_argument("--sigma", type=float, default=None, help="stage C: the sigma chosen from stage B")
     ap.add_argument("--jobs", type=int, default=1)
     ap.add_argument("--out", type=Path, default=None)
@@ -182,7 +216,7 @@ def main() -> None:
     runs = plan(args.stage, args.sigma, args.smoke)
     print(f"stage {args.stage}: {len(runs)} runs -> {out}")
     for r in runs:
-        print(f"  {r.run:32s} {r.condition:7s} p={r.p:g} sigma={r.sigma:g} seed={r.seed}")
+        print(f"  {r.run:44s} {r.condition:7s} p={r.p:g} sigma={r.sigma:g} seed={r.seed}")
     if args.list:
         return
     (out / "runs").mkdir(parents=True, exist_ok=True)

@@ -242,3 +242,27 @@ the Krum setting, and σ.
     as a reproducibility check across sessions;
   - Multi-Krum always on: none, strong, medium, weak, c2of8.
 - Kaggle: `!bash run_kaggle_cpc.sh xp9_D2` (~75 min) → `xp9_pilot_D2.zip`.
+
+### Stage D2 results (2026-12-02)
+- All 17 runs finished. The 3 repeated runs are bit-identical to stage D (paired design across sessions holds).
+- **Multi-Krum trains, at a cost:** no-attack accuracy 0.61 (no defense 0.75, plain Krum 0.115).
+- **Multi-Krum stops the strong attack (corner 8/8, 5 attackers) for 100 blocks:** attack success ≤ 0.1 from
+  block 40 to 139 (no defense: 0.98 within 5 blocks), then a sudden break-through at block 140 (→ 1.0).
+- **It does not stop the 1- and 3-attacker attacks at ≤ 50 % poison:** c2of8 0.87 in window (off 0.96),
+  medium 0.90 (off 0.96); weak 0.14 (off 0.26, a weak attack anyway).
+- Clip + noise, weaker backdoors (no-defense baseline in window): c1of8 0.94 → 0.78 (σ 0) / 0.60 (σ 0.1);
+  c2of8 0.96 → 0.86 / 0.77; p2of8 0.94 → 0.81 / 0.72. σ 0.1 costs 0.18 accuracy.
+- Reading: low-share backdoor gradients hide in the honest spread (micro-batch 8); only high-share poisoning is
+  an outlier that Multi-Krum can drop. Proposed next (pending decision): Multi-Krum as the defense, with
+  high-share attacks, plus a pilot on recovery after switching off.
+
+### Stage D3 (decided 2026-12-02): Multi-Krum as the defense, heavy poisoning, recovery
+- New defense `multikrum13`: Multi-Krum with m = n − f = 13 (drops only the 3 worst-scored gradients).
+- 19 runs, seed 0, attacks persistent from block 40:
+  - heavy poisoning, each off / Multi-Krum m = 7 / m = 13 (15 runs): corner 8/8 with 1 attacker, corner 8/8 with
+    3, patch 8/8 with 3, flip 8/8 with 3, corner 4/8 with 3;
+  - m = 13 on no attack (accuracy cost) and on strong (5 attackers) (2 runs);
+  - recovery: no attack, Multi-Krum (m = 7, m = 13) on for blocks 0–199 then off (2 runs). The m = 7 one must
+    equal the stage D2 always-on run before block 200 (same seed).
+- Analysis: section 6 adds "blocks to 0.5" (break-through time); new section 7 (`analysis/recovery.csv`).
+- Kaggle: `!bash run_kaggle_cpc.sh xp9_D3` (~80 min) → `xp9_pilot_D3.zip`.

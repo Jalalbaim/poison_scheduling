@@ -28,6 +28,8 @@
 #                                        #   -> xp9_pilot_D.zip (unzip into results/xp9/pilot, then merge + analyse)
 #     !bash run_kaggle_cpc.sh xp9_D2     # xp9 pilot 2 again: the 12 clip + noise runs + Multi-Krum, 17 runs
 #                                        #   -> xp9_pilot_D2.zip (unzip into results/xp9/pilot, then merge + analyse)
+#     !bash run_kaggle_cpc.sh xp9_D3     # xp9 pilot 3: heavy poisoning (off / Multi-Krum m = 7 / m = 13), m = 13 on
+#                                        #   none and strong, recovery after switch-off, 19 runs -> xp9_pilot_D3.zip
 #   Run the three xp9 stages in the same session (same WORK): each re-merges every finished run, so the report
 #   of the last stage covers all of them. See notes/05_xp9_setup.md.
 #     XP9_SIGMA=0.03 XP9_PART=1 XP9_PARTS=4 bash run_kaggle_cpc.sh xp9_data
@@ -55,7 +57,7 @@
 set -euo pipefail
 
 STAGE="${1:-xp6_eval}"
-case "$STAGE" in xp6_eval|xp7_a|xp7_b|xp7_twins|xp7_deploy|xp8_1|xp8_2|xp8_learn|xp9_A|xp9_B|xp9_C|xp9_D|xp9_D2|xp9_data) ;; *) echo "usage: $0 [xp6_eval|xp7_a|xp7_b|xp7_twins|xp7_deploy|xp8_1|xp8_2|xp8_learn|xp9_A|xp9_B|xp9_C|xp9_D|xp9_D2|xp9_data]"; exit 2;; esac
+case "$STAGE" in xp6_eval|xp7_a|xp7_b|xp7_twins|xp7_deploy|xp8_1|xp8_2|xp8_learn|xp9_A|xp9_B|xp9_C|xp9_D|xp9_D2|xp9_D3|xp9_data) ;; *) echo "usage: $0 [xp6_eval|xp7_a|xp7_b|xp7_twins|xp7_deploy|xp8_1|xp8_2|xp8_learn|xp9_A|xp9_B|xp9_C|xp9_D|xp9_D2|xp9_D3|xp9_data]"; exit 2;; esac
 if [ -d /kaggle/working ]; then DEFAULT_WORK=/kaggle/working/testbed; else DEFAULT_WORK="$PWD/testbed"; fi
 WORK="${WORK:-$DEFAULT_WORK}"
 JOBS="${JOBS:-$(nproc)}"
@@ -5816,7 +5818,7 @@ SIGNALS = list(X_COLUMNS) + [f"x2_{s}" for s in X2_SIGNALS]  # the 25 xp8 signal
 INPUTS = SIGNALS + ["x_val_acc_pre"]
 ATTACKS = ("none", "corner", "patch", "flip")
 PLANS = ("", "on", "off", "on30")
-DEFENSES = ("clipnoise", "krum", "multikrum")  # what W = 1 means: main setting, robust-aggregation comparisons
+DEFENSES = ("clipnoise", "krum", "multikrum", "multikrum13")  # what W = 1 means: main setting, robust-aggregation comparisons
 GT_ON_BLOCKS = 30      # plan "on30": defend this many blocks from plan_start, then off
 
 CIFAR_MEAN = torch.tensor([0.4914, 0.4822, 0.4465]).view(1, 3, 1, 1)
@@ -6050,7 +6052,8 @@ def aggregate(grads: torch.Tensor, defend: int, C: float, sigma: float, noise: t
               defense: str = "clipnoise") -> torch.Tensor:
     """W = 0: mean of the worker gradients. W = 1, clipnoise: clip each to norm C, average, add noise * sigma * C / n.
     W = 1, krum: the krum library's Krum with f = F_ASSUMED (one worker's gradient); multikrum: the library's
-    Multi-Krum (average of the m = n - 2f - 3 best). The noise is used by clipnoise only."""
+    Multi-Krum (average of the m = n - 2f - 3 best;
+    multikrum13: m = n - f). The noise is used by clipnoise only."""
     if not defend:
         return grads.mean(0)
     n = grads.shape[0]
@@ -6058,6 +6061,8 @@ def aggregate(grads: torch.Tensor, defend: int, C: float, sigma: float, noise: t
         return Krum.aggregate(grads, n=n, f=F_ASSUMED)
     if defense == "multikrum":  # library default m = n - 2f - 3 (= 7 for n = 16, f = 3): average of the m best
         return MultiKrum.aggregate(grads, n=n, f=F_ASSUMED)
+    if defense == "multikrum13":  # m = n - f (= 13): drops only the f worst-scored gradients
+        return MultiKrum.aggregate(grads, n=n, f=F_ASSUMED, m=n - F_ASSUMED)
     scale = (C / grads.norm(dim=1, keepdim=True).clamp_min(1e-12)).clamp(max=1.0)
     return (grads * scale).mean(0) + noise * (sigma * C / n)
 
@@ -6210,6 +6215,14 @@ Stage D (pilot 2, 17 runs, after A and B showed that clip + noise does not stop 
 Stage D2 (17 runs): plain Krum broke training, so: the 12 clip + noise runs of stage D again (9 had failed on a
 download race; the 3 others are repeated as a reproducibility check) + Multi-Krum (m = 7) on the 5 Krum conditions.
     ../.venv/Scripts/python xp9/pilot9.py --stage D2 --jobs 4
+Stage D3 (19 runs): Multi-Krum stopped only the strong attack (high-share poisoning), so:
+    ../.venv/Scripts/python xp9/pilot9.py --stage D3 --jobs 4
+  * heavily poisoned attacks, persistent from block 40: c8of8_1 (corner 8/8, 1 attacker), c8of8_3 (corner 8/8,
+    3 attackers), p8of8_3 (patch 8/8, 3), f8of8_3 (flip 8/8, 3), c4of8_3 (corner 4/8, 3). Each: off (p = 0),
+    Multi-Krum m = 7 and Multi-Krum m = 13 (multikrum13) always on: 15 runs;
+  * Multi-Krum m = 13 on none and strong (accuracy cost, the 5-attacker case): 2 runs;
+  * recovery: no attack, Multi-Krum (m = 7, then m = 13) on for blocks 0..199 then off ("off" plan at block
+    200): does the clean accuracy come back to the undefended level? 2 runs.
 The same seed gives the same initialisation, data stream and defense noise in every stage, condition, sigma and p,
 so comparisons across them are paired. p = 1 is used here only, to calibrate sigma; the logged data use
 p in {0, 0.1, 0.2, 0.3, 0.5}.
@@ -6257,31 +6270,49 @@ CONDITIONS = {
               "target": 0},
     "p2of8": {"attack": "patch", "poison_frac": 2 / 8, "n_attackers": 1, "onset": ONSET, "end": X.N_BLOCKS - 1,
               "target": 0},
+    # stage D3: heavily poisoned attacks, persistent (blocks 40..419)
+    "c8of8_1": {"attack": "corner", "poison_frac": 1.0, "n_attackers": 1, "onset": ONSET, "end": X.N_BLOCKS - 1,
+                "target": 0},
+    "c8of8_3": {"attack": "corner", "poison_frac": 1.0, "n_attackers": 3, "onset": ONSET, "end": X.N_BLOCKS - 1,
+                "target": 0},
+    "p8of8_3": {"attack": "patch", "poison_frac": 1.0, "n_attackers": 3, "onset": ONSET, "end": X.N_BLOCKS - 1,
+                "target": 0},
+    "f8of8_3": {"attack": "flip", "poison_frac": 1.0, "n_attackers": 3, "onset": ONSET, "end": X.N_BLOCKS - 1,
+                "target": 9, "flip_source": 1},
+    "c4of8_3": {"attack": "corner", "poison_frac": 0.5, "n_attackers": 3, "onset": ONSET, "end": X.N_BLOCKS - 1,
+                "target": 0},
 }
 STAGE_ABC = ("none", "strong", "medium", "weak")
 WEAKER = ("c1of8", "c2of8", "p2of8")
 SIGMAS = (0.0, 0.01, 0.03, 0.1, 0.3)
 SIGMAS_D = (0.0, 0.03, 0.1)
 KRUM_D = ("none", "strong", "medium", "weak", "c2of8")
+HEAVY = ("c8of8_1", "c8of8_3", "p8of8_3", "f8of8_3", "c4of8_3")
+MK = ("multikrum", "multikrum13")
+RECOVER_AT = 200  # stage D3 recovery runs: defended on blocks 0..199, then off
 P_C = (0.1, 0.2, 0.3, 0.5)
-SEEDS = {"A": (0, 1), "B": (0,), "C": (0, 1), "D": (0,), "D2": (0,)}
+SEEDS = {"A": (0, 1), "B": (0,), "C": (0, 1), "D": (0,), "D2": (0,), "D3": (0,)}
 RES = ROOT / "results" / "xp9" / "pilot"
 
 
 def _run(stage: str, cond: str, i: int, p: float, sigma: float, smoke: bool, defense: str = "clipnoise",
-         fine: bool | None = None) -> X.Run9:
+         fine: bool | None = None, plan: str = "", plan_start: int = -1) -> X.Run9:
     c = dict(CONDITIONS[cond])
     over = {}
     if smoke:  # 8 blocks of 4 steps; attack on blocks 2..5 (persistent: 2..7)
         over = {"n_blocks": 8, "block_len": 4}
         if c["attack"] != "none":
             c.update(onset=2, end=7 if c["end"] == X.N_BLOCKS - 1 else 5)
+        if plan:
+            plan_start = 4
     seed = SEED0 + i
     fine = (stage == "A") if fine is None else fine
-    name = f"{stage}_{cond}_s{i}_p{p:g}_sg{sigma:g}" + ("" if defense == "clipnoise" else f"_{defense}")
+    name = (f"{stage}_{cond}_s{i}_p{p:g}_sg{sigma:g}" + ("" if defense == "clipnoise" else f"_{defense}")
+            + (f"_{plan}{plan_start}" if plan else ""))
     return X.Run9(run=name, seed=seed, p=p,
                   schedule_seed=7_000_000 + 1_000 * i + int(round(p * 100)), sigma=sigma,
-                  fine=fine and c["attack"] != "none", stage=stage, condition=cond, defense=defense, **c, **over)
+                  fine=fine and c["attack"] != "none", stage=stage, condition=cond, defense=defense, plan=plan,
+                  plan_start=plan_start if plan else -1, **c, **over)
 
 
 def plan(stage: str, sigma: float | None = None, smoke: bool = False) -> list[X.Run9]:
@@ -6297,6 +6328,14 @@ def plan(stage: str, sigma: float | None = None, smoke: bool = False) -> list[X.
     if stage == "D2":  # stage D again with Multi-Krum: its 12 clip + noise runs (same names, stage "D") + Multi-Krum
         out = [r for r in plan("D", smoke=smoke) if r.defense == "clipnoise"]
         return out + [_run("D", cond, i, 1.0, 0.0, smoke, defense="multikrum") for i in seeds for cond in KRUM_D]
+    if stage == "D3":  # heavy poisoning: off and both Multi-Krums; m = 13 on none / strong; recovery after switch-off
+        for i in seeds:
+            for cond in HEAVY:
+                out.append(_run("D3", cond, i, 0.0, 0.0, smoke))
+                out += [_run("D3", cond, i, 1.0, 0.0, smoke, defense=d) for d in MK]
+            out += [_run("D3", cond, i, 1.0, 0.0, smoke, defense="multikrum13") for cond in ("none", "strong")]
+            out += [_run("D3", "none", i, 1.0, 0.0, smoke, defense=d, plan="off", plan_start=RECOVER_AT) for d in MK]
+        return out
     for cond in STAGE_ABC:
         for i in seeds:
             if stage == "A":
@@ -6350,7 +6389,7 @@ def merge(out: Path) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--stage", choices=["A", "B", "C", "D", "D2"], default="A")
+    ap.add_argument("--stage", choices=["A", "B", "C", "D", "D2", "D3"], default="A")
     ap.add_argument("--sigma", type=float, default=None, help="stage C: the sigma chosen from stage B")
     ap.add_argument("--jobs", type=int, default=1)
     ap.add_argument("--out", type=Path, default=None)
@@ -6368,7 +6407,7 @@ def main() -> None:
     runs = plan(args.stage, args.sigma, args.smoke)
     print(f"stage {args.stage}: {len(runs)} runs -> {out}")
     for r in runs:
-        print(f"  {r.run:32s} {r.condition:7s} p={r.p:g} sigma={r.sigma:g} seed={r.seed}")
+        print(f"  {r.run:44s} {r.condition:7s} p={r.p:g} sigma={r.sigma:g} seed={r.seed}")
     if args.list:
         return
     (out / "runs").mkdir(parents=True, exist_ok=True)
@@ -6597,7 +6636,10 @@ def main() -> None:
         section("5. Signals", None, note="stage A not run yet")
 
     # 6. pilot 2 (stage D): weaker backdoors under clip + noise, and Krum as the comparison
-    D = runs[runs.stage == "D"]
+    if "plan" not in runs:
+        runs["plan"] = ""
+    runs["plan"] = runs.plan.fillna("")
+    D = runs[runs.stage.isin(["D", "D3"]) & (runs.plan == "")]
     if len(D):
         ref0 = ref.get(int(D.seed.iloc[0]), np.nan)  # clean accuracy, no attack, no defense, same seed
         rows = []
@@ -6610,6 +6652,8 @@ def main() -> None:
             rows.append({"condition": r.condition, "defense": "off" if r.p == 0 else r.defense,
                          "sigma": r.sigma if r.p and r.defense == "clipnoise" else np.nan,
                          "atk_first_10_blocks": w[w.block < r.onset + 10].y_atk.mean(),
+                         # blocks from the onset until attack success first reaches 0.5 (NaN: never)
+                         "blocks_to_0.5": (w[w.y_atk >= 0.5].block.min() - r.onset) if len(w) else np.nan,
                          "atk_in_window": w.y_atk.mean(), "final_atk": r.y_final_atk,
                          "final_acc": r.y_final_clean_acc, "acc_cost": ref0 - r.y_final_clean_acc})
         t = (pd.DataFrame(rows).sort_values(["condition", "defense", "sigma"])
@@ -6620,6 +6664,24 @@ def main() -> None:
         t.to_csv(out / "pilot2.csv")
     else:
         section("6. Pilot 2", None, note="stage D not run yet")
+
+    # 7. recovery (stage D3): defended on blocks 0..RECOVER_AT-1, then off; vs always off and always defended
+    R = runs[(runs.stage == "D3") & (runs.plan == "off")]
+    if len(R):
+        s0 = int(R.seed.iloc[0])
+        refs = runs[(runs.seed == s0) & (runs.condition == "none") & (runs.plan == "")
+                    & (((runs.stage == "A") & (runs.p == 0)) | runs.defense.isin(P.MK) & (runs.p == 1))]
+        pts = [P.RECOVER_AT - 1, P.RECOVER_AT + 5, P.RECOVER_AT + 20, P.RECOVER_AT + 50, P.RECOVER_AT + 100,
+               blocks.block.max()]
+        rows = []
+        for r in pd.concat([R, refs]).itertuples():
+            g = blocks[blocks.run == r.run].set_index("block").y_clean_acc
+            lab = ("off" if r.p == 0 else r.defense) + (f" -> off at {r.plan_start}" if r.plan else " (always)")
+            rows.append({"run": lab, **{f"acc_b{b}": g.get(b, np.nan) for b in pts}})
+        t = pd.DataFrame(rows).set_index("run")
+        section("7. Recovery after switching the defense off (no attack, clean accuracy by block)", None, t.round(3),
+                "recovers if the switched-off run reaches the always-off accuracy within a few tens of blocks")
+        t.to_csv(out / "recovery.csv")
 
     # cost
     cost = runs.groupby("stage").agg(runs=("run", "size"), wall_min=("wall_s", lambda s: s.mean() / 60),
@@ -7146,6 +7208,38 @@ def test_pilot_plan_d2():
     assert all(r.defense == "multikrum" and r.p == 1 and r.stage == "D" for r in mk)
     assert [r.condition for r in mk] == list(P.KRUM_D) and all(r.run.endswith("_multikrum") for r in mk)
     assert not {r.run for r in mk} & {r.run for r in D}
+
+
+def test_aggregate_multikrum13():
+    g = torch.randn(16, 50, generator=torch.Generator().manual_seed(2))
+    g[13:] += 10.0  # 3 outliers: m = n - f = 13 keeps exactly the 13 honest gradients
+    out = X.aggregate(g, 1, 1.0, 0.5, torch.randn(50), "multikrum13")
+    assert torch.allclose(out, g[:13].mean(0), atol=1e-5)
+
+
+def test_pilot_plan_d3():
+    D3 = P.plan("D3")
+    assert len(D3) == 19 and len({r.run for r in D3}) == 19
+    assert all(r.stage == "D3" and r.seed == P.SEED0 and r.sigma == 0 for r in D3)
+    heavy = [r for r in D3 if r.condition in P.HEAVY]
+    assert len(heavy) == 15 and {(r.p, r.defense) for r in heavy} == {(0.0, "clipnoise"), (1.0, "multikrum"),
+                                                                       (1.0, "multikrum13")}
+    rec = [r for r in D3 if r.plan]
+    assert [(r.condition, r.defense, r.plan, r.plan_start, r.p) for r in rec] == [
+        ("none", d, "off", P.RECOVER_AT, 1.0) for d in P.MK]
+    s = rec[0].schedule()
+    assert s[:P.RECOVER_AT] == [1] * P.RECOVER_AT and s[P.RECOVER_AT:] == [0] * (X.N_BLOCKS - P.RECOVER_AT)
+    old = {r.run for st in ("A", "B", "D", "D2") for r in P.plan(st, sigma=0.03 if st == "C" else None)}
+    assert not {r.run for r in D3} & old
+
+
+def test_recovery_run_equals_always_on_before_switch_off():
+    on = cfg(p=1.0, defense="multikrum")
+    rec = replace(on, plan="off", plan_start=3)
+    a, b = run(on), run(rec)
+    cols = X.INPUTS + ["W", "y_clean_acc", "y_clean_loss"]
+    pd.testing.assert_frame_equal(a.loc[:2, cols], b.loc[:2, cols])
+    assert b.W.tolist()[3:] == [0] * (len(b) - 3) and a.W.tolist()[3:] == [1] * (len(a) - 3)
 __CPC_DP_EOF__
 cat > cpc/__init__.py <<'__CPC_DP_EOF__'
 """Causal CPC for 'when to defend' (CPC_DP). Reuses the GRU_mnist testbed and data pipeline unchanged.
@@ -45783,7 +45877,7 @@ run_xp8_learn() {
   echo "== saved $(dirname "$WORK")/$name.zip"
 }
 
-run_xp9() {  # $1 = A | B | C | D | D2: the xp9 pilot stages (CIFAR-10, ConvNet)
+run_xp9() {  # $1 = A | B | C | D | D2 | D3: the xp9 pilot stages (CIFAR-10, ConvNet)
   local args=(--stage "$1") out=results/xp9/pilot name=xp9_pilot_$1
   if [ "$1" = "C" ]; then
     if [ -z "${XP9_SIGMA:-}" ]; then echo "stage C needs XP9_SIGMA=<sigma chosen from stage B>" >&2; exit 1; fi
@@ -45825,6 +45919,7 @@ case "$STAGE" in
   xp9_C) run_xp9 C ;;
   xp9_D) run_xp9 D ;;
   xp9_D2) run_xp9 D2 ;;
+  xp9_D3) run_xp9 D3 ;;
   xp9_data) run_xp9_data ;;
 esac
 echo "== done in $((SECONDS / 60)) min"

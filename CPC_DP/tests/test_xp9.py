@@ -310,3 +310,35 @@ def test_pilot_plan_d2():
     assert all(r.defense == "multikrum" and r.p == 1 and r.stage == "D" for r in mk)
     assert [r.condition for r in mk] == list(P.KRUM_D) and all(r.run.endswith("_multikrum") for r in mk)
     assert not {r.run for r in mk} & {r.run for r in D}
+
+
+def test_aggregate_multikrum13():
+    g = torch.randn(16, 50, generator=torch.Generator().manual_seed(2))
+    g[13:] += 10.0  # 3 outliers: m = n - f = 13 keeps exactly the 13 honest gradients
+    out = X.aggregate(g, 1, 1.0, 0.5, torch.randn(50), "multikrum13")
+    assert torch.allclose(out, g[:13].mean(0), atol=1e-5)
+
+
+def test_pilot_plan_d3():
+    D3 = P.plan("D3")
+    assert len(D3) == 19 and len({r.run for r in D3}) == 19
+    assert all(r.stage == "D3" and r.seed == P.SEED0 and r.sigma == 0 for r in D3)
+    heavy = [r for r in D3 if r.condition in P.HEAVY]
+    assert len(heavy) == 15 and {(r.p, r.defense) for r in heavy} == {(0.0, "clipnoise"), (1.0, "multikrum"),
+                                                                       (1.0, "multikrum13")}
+    rec = [r for r in D3 if r.plan]
+    assert [(r.condition, r.defense, r.plan, r.plan_start, r.p) for r in rec] == [
+        ("none", d, "off", P.RECOVER_AT, 1.0) for d in P.MK]
+    s = rec[0].schedule()
+    assert s[:P.RECOVER_AT] == [1] * P.RECOVER_AT and s[P.RECOVER_AT:] == [0] * (X.N_BLOCKS - P.RECOVER_AT)
+    old = {r.run for st in ("A", "B", "D", "D2") for r in P.plan(st, sigma=0.03 if st == "C" else None)}
+    assert not {r.run for r in D3} & old
+
+
+def test_recovery_run_equals_always_on_before_switch_off():
+    on = cfg(p=1.0, defense="multikrum")
+    rec = replace(on, plan="off", plan_start=3)
+    a, b = run(on), run(rec)
+    cols = X.INPUTS + ["W", "y_clean_acc", "y_clean_loss"]
+    pd.testing.assert_frame_equal(a.loc[:2, cols], b.loc[:2, cols])
+    assert b.W.tolist()[3:] == [0] * (len(b) - 3) and a.W.tolist()[3:] == [1] * (len(a) - 3)
