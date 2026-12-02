@@ -55,6 +55,7 @@ if (ROOT.parent / "GRU_mnist" / "poison_testbed").exists():  # local layout; on 
 sys.path.insert(0, str(ROOT))
 
 from krum.primitives.aggregators.krum import Krum  # noqa: E402
+from krum.primitives.aggregators.multikrum import MultiKrum  # noqa: E402
 from poison_testbed.signals import X2_SIGNALS, X_COLUMNS, SignalTrackerV2, round_signals  # noqa: E402
 
 # ----------------------------------------------------------------------------- constants
@@ -76,7 +77,7 @@ SIGNALS = list(X_COLUMNS) + [f"x2_{s}" for s in X2_SIGNALS]  # the 25 xp8 signal
 INPUTS = SIGNALS + ["x_val_acc_pre"]
 ATTACKS = ("none", "corner", "patch", "flip")
 PLANS = ("", "on", "off", "on30")
-DEFENSES = ("clipnoise", "krum")  # what W = 1 means: main setting, and the robust-aggregation comparison
+DEFENSES = ("clipnoise", "krum", "multikrum")  # what W = 1 means: main setting, robust-aggregation comparisons
 GT_ON_BLOCKS = 30      # plan "on30": defend this many blocks from plan_start, then off
 
 CIFAR_MEAN = torch.tensor([0.4914, 0.4822, 0.4465]).view(1, 3, 1, 1)
@@ -190,6 +191,14 @@ def stamp(x: torch.Tensor, trigger: str) -> torch.Tensor:
     return x
 
 
+def prepare_cifar() -> None:
+    """Download CIFAR-10 once, in the calling process. Call it before starting parallel runs: runs that download
+    it at the same time corrupt each other's copy ("pickle data was truncated", pilot stage D on Kaggle)."""
+    from torchvision import datasets
+    for train in (True, False):
+        datasets.CIFAR10(str(DATA_ROOT), train=train, download=True)
+
+
 @lru_cache(maxsize=2)
 def load_cifar(device: str) -> Cifar:
     from torchvision import datasets
@@ -301,12 +310,15 @@ class FlatModel:
 def aggregate(grads: torch.Tensor, defend: int, C: float, sigma: float, noise: torch.Tensor,
               defense: str = "clipnoise") -> torch.Tensor:
     """W = 0: mean of the worker gradients. W = 1, clipnoise: clip each to norm C, average, add noise * sigma * C / n.
-    W = 1, krum: the krum library's Krum with f = F_ASSUMED (one worker's gradient; the noise is not used)."""
+    W = 1, krum: the krum library's Krum with f = F_ASSUMED (one worker's gradient); multikrum: the library's
+    Multi-Krum (average of the m = n - 2f - 3 best). The noise is used by clipnoise only."""
     if not defend:
         return grads.mean(0)
     n = grads.shape[0]
     if defense == "krum":
         return Krum.aggregate(grads, n=n, f=F_ASSUMED)
+    if defense == "multikrum":  # library default m = n - 2f - 3 (= 7 for n = 16, f = 3): average of the m best
+        return MultiKrum.aggregate(grads, n=n, f=F_ASSUMED)
     scale = (C / grads.norm(dim=1, keepdim=True).clamp_min(1e-12)).clamp(max=1.0)
     return (grads * scale).mean(0) + noise * (sigma * C / n)
 

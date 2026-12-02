@@ -286,3 +286,27 @@ def test_pilot_plan_d():
     assert all(r.n_attackers == 1 and r.end == X.N_BLOCKS - 1 for r in D if r.condition in P.WEAKER)
     assert [r.k_poisoned for r in off] == [1, 2, 2]
     assert {r.seed for r in D} == {P.SEED0}
+
+
+def test_aggregate_multikrum():
+    g = torch.randn(16, 50, generator=torch.Generator().manual_seed(1))
+    g[13:] += 10.0  # 3 outliers
+    out = X.aggregate(g, 1, 1.0, 0.5, torch.randn(50), "multikrum")
+    # the average of m = n - 2f - 3 = 7 honest gradients, no noise: equal to the mean of some 7 of the 13 honest ones
+    from itertools import combinations
+
+    from krum.primitives.aggregators.multikrum import MultiKrum
+    honest = g[:13]
+    order = (honest - out).norm(dim=1).argsort()
+    assert any(torch.allclose(out, honest[list(c)].mean(0), atol=1e-5) for c in combinations(order[:10].tolist(), 7))
+    assert torch.equal(out, MultiKrum.aggregate(g, n=16, f=3))
+
+
+def test_pilot_plan_d2():
+    D, D2 = P.plan("D"), P.plan("D2")
+    clip = [r for r in D if r.defense == "clipnoise"]
+    assert len(D2) == 17 and [r.run for r in D2[:12]] == [r.run for r in clip]
+    mk = D2[12:]
+    assert all(r.defense == "multikrum" and r.p == 1 and r.stage == "D" for r in mk)
+    assert [r.condition for r in mk] == list(P.KRUM_D) and all(r.run.endswith("_multikrum") for r in mk)
+    assert not {r.run for r in mk} & {r.run for r in D}

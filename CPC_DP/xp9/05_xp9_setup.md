@@ -217,3 +217,28 @@ Kaggle: `!bash run_kaggle_cpc.sh xp9_D`, about 17 × 4.3 min ≈ 75 min. Unzip i
 
 **After pilot 2:** revise the 852-run plan (`data9.py`): the weaker attack list for clip + noise, the size of
 the Krum setting, and σ.
+
+### Pilot 2 results (2026-12-02): 8 of 17 runs
+- **9 runs failed for a technical reason.** Parallel runs in a fresh session downloaded CIFAR-10 at the same
+  time and corrupted it ("pickle data was truncated"). Fixed: `prepare_cifar()` now downloads it once, before
+  the parallel runs (`pilot9.py`, `data9.py`). All three undefended weaker-attack runs were among the failures.
+- **Plain Krum (f = 3) breaks training.** With no attack the final accuracy is 0.115 and the loss stays at
+  2.3 for the whole run. Its low attack success on c2of8, weak and medium is meaningless, because the model
+  learns nothing. Strong (5 attackers > f): the backdoor still reaches 1.0.
+- **Clip + noise does not stop even the weakest backdoor** (corner 1/8, 1 attacker = 0.8% of the batch):
+  - σ = 0: 0.78 over the window, 0.82 final;
+  - σ = 0.1: 0.60 / 0.73, with accuracy 0.57;
+  - patch 2/8 at σ = 0.03: 0.79 / 0.84.
+- **The weak backdoor gets in more slowly:** about 0.2 after 10 blocks and 0.5 after 20 blocks (500 steps).
+  Blocks of 25 steps would leave time to react, if a defense worked.
+- **Proposed next (pending decision):** rerun the 9 failed runs, and test Multi-Krum (library default
+  m = n − 2f − 3 = 7) in place of plain Krum.
+
+### Stage D2 (decided 2026-12-02): Multi-Krum instead of plain Krum
+- New defense `multikrum`: the library's Multi-Krum with f = 3 and its default m = n − 2f − 3 = 7 (average of
+  the 7 best gradients, 56 images per step).
+- 17 runs:
+  - the 12 clip + noise runs of stage D: 9 failed on the download race, and the 3 that finished are repeated
+    as a reproducibility check across sessions;
+  - Multi-Krum always on: none, strong, medium, weak, c2of8.
+- Kaggle: `!bash run_kaggle_cpc.sh xp9_D2` (~75 min) → `xp9_pilot_D2.zip`.

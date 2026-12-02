@@ -26,6 +26,8 @@
 #     XP9_SIGMA=0.03 bash run_kaggle_cpc.sh xp9_C   # xp9 pilot stage C: chosen sigma, p in {0.1..0.5}, 32 runs
 #     !bash run_kaggle_cpc.sh xp9_D      # xp9 pilot 2: weaker backdoors (clip + noise) and Krum, 17 runs
 #                                        #   -> xp9_pilot_D.zip (unzip into results/xp9/pilot, then merge + analyse)
+#     !bash run_kaggle_cpc.sh xp9_D2     # xp9 pilot 2 again: the 12 clip + noise runs + Multi-Krum, 17 runs
+#                                        #   -> xp9_pilot_D2.zip (unzip into results/xp9/pilot, then merge + analyse)
 #   Run the three xp9 stages in the same session (same WORK): each re-merges every finished run, so the report
 #   of the last stage covers all of them. See notes/05_xp9_setup.md.
 #     XP9_SIGMA=0.03 XP9_PART=1 XP9_PARTS=4 bash run_kaggle_cpc.sh xp9_data
@@ -53,7 +55,7 @@
 set -euo pipefail
 
 STAGE="${1:-xp6_eval}"
-case "$STAGE" in xp6_eval|xp7_a|xp7_b|xp7_twins|xp7_deploy|xp8_1|xp8_2|xp8_learn|xp9_A|xp9_B|xp9_C|xp9_D|xp9_data) ;; *) echo "usage: $0 [xp6_eval|xp7_a|xp7_b|xp7_twins|xp7_deploy|xp8_1|xp8_2|xp8_learn|xp9_A|xp9_B|xp9_C|xp9_D|xp9_data]"; exit 2;; esac
+case "$STAGE" in xp6_eval|xp7_a|xp7_b|xp7_twins|xp7_deploy|xp8_1|xp8_2|xp8_learn|xp9_A|xp9_B|xp9_C|xp9_D|xp9_D2|xp9_data) ;; *) echo "usage: $0 [xp6_eval|xp7_a|xp7_b|xp7_twins|xp7_deploy|xp8_1|xp8_2|xp8_learn|xp9_A|xp9_B|xp9_C|xp9_D|xp9_D2|xp9_data]"; exit 2;; esac
 if [ -d /kaggle/working ]; then DEFAULT_WORK=/kaggle/working/testbed; else DEFAULT_WORK="$PWD/testbed"; fi
 WORK="${WORK:-$DEFAULT_WORK}"
 JOBS="${JOBS:-$(nproc)}"

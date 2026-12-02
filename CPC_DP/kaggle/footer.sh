@@ -71,7 +71,7 @@ run_xp8_learn() {
   echo "== saved $(dirname "$WORK")/$name.zip"
 }
 
-run_xp9() {  # $1 = A | B | C | D: the xp9 pilot stages (CIFAR-10, ConvNet)
+run_xp9() {  # $1 = A | B | C | D | D2: the xp9 pilot stages (CIFAR-10, ConvNet)
   local args=(--stage "$1") out=results/xp9/pilot name=xp9_pilot_$1
   if [ "$1" = "C" ]; then
     if [ -z "${XP9_SIGMA:-}" ]; then echo "stage C needs XP9_SIGMA=<sigma chosen from stage B>" >&2; exit 1; fi
@@ -112,6 +112,7 @@ case "$STAGE" in
   xp9_B) run_xp9 B ;;
   xp9_C) run_xp9 C ;;
   xp9_D) run_xp9 D ;;
+  xp9_D2) run_xp9 D2 ;;
   xp9_data) run_xp9_data ;;
 esac
 echo "== done in $((SECONDS / 60)) min"

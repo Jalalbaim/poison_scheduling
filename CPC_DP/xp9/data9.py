@@ -165,6 +165,8 @@ def main() -> None:
     t0 = time.time()
     deadline = t0 + 3600 * args.max_hours if args.max_hours else float("inf")
     queue = list(todo)
+    if todo and not args.synthetic:
+        X.prepare_cifar()  # once, before the parallel runs (they must not download it at the same time)
     with ProcessPoolExecutor(max_workers=args.jobs, mp_context=get_context("spawn")) as pool:
         futs = set()
         done_n = 0

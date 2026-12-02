@@ -26,6 +26,8 @@
 #     XP9_SIGMA=0.03 bash run_kaggle_cpc.sh xp9_C   # xp9 pilot stage C: chosen sigma, p in {0.1..0.5}, 32 runs
 #     !bash run_kaggle_cpc.sh xp9_D      # xp9 pilot 2: weaker backdoors (clip + noise) and Krum, 17 runs
 #                                        #   -> xp9_pilot_D.zip (unzip into results/xp9/pilot, then merge + analyse)
+#     !bash run_kaggle_cpc.sh xp9_D2     # xp9 pilot 2 again: the 12 clip + noise runs + Multi-Krum, 17 runs
+#                                        #   -> xp9_pilot_D2.zip (unzip into results/xp9/pilot, then merge + analyse)
 #   Run the three xp9 stages in the same session (same WORK): each re-merges every finished run, so the report
 #   of the last stage covers all of them. See notes/05_xp9_setup.md.
 #     XP9_SIGMA=0.03 XP9_PART=1 XP9_PARTS=4 bash run_kaggle_cpc.sh xp9_data
@@ -53,7 +55,7 @@
 set -euo pipefail
 
 STAGE="${1:-xp6_eval}"
-case "$STAGE" in xp6_eval|xp7_a|xp7_b|xp7_twins|xp7_deploy|xp8_1|xp8_2|xp8_learn|xp9_A|xp9_B|xp9_C|xp9_D|xp9_data) ;; *) echo "usage: $0 [xp6_eval|xp7_a|xp7_b|xp7_twins|xp7_deploy|xp8_1|xp8_2|xp8_learn|xp9_A|xp9_B|xp9_C|xp9_D|xp9_data]"; exit 2;; esac
+case "$STAGE" in xp6_eval|xp7_a|xp7_b|xp7_twins|xp7_deploy|xp8_1|xp8_2|xp8_learn|xp9_A|xp9_B|xp9_C|xp9_D|xp9_D2|xp9_data) ;; *) echo "usage: $0 [xp6_eval|xp7_a|xp7_b|xp7_twins|xp7_deploy|xp8_1|xp8_2|xp8_learn|xp9_A|xp9_B|xp9_C|xp9_D|xp9_D2|xp9_data]"; exit 2;; esac
 if [ -d /kaggle/working ]; then DEFAULT_WORK=/kaggle/working/testbed; else DEFAULT_WORK="$PWD/testbed"; fi
 WORK="${WORK:-$DEFAULT_WORK}"
 JOBS="${JOBS:-$(nproc)}"
@@ -5792,6 +5794,7 @@ if (ROOT.parent / "GRU_mnist" / "poison_testbed").exists():  # local layout; on 
 sys.path.insert(0, str(ROOT))
 
 from krum.primitives.aggregators.krum import Krum  # noqa: E402
+from krum.primitives.aggregators.multikrum import MultiKrum  # noqa: E402
 from poison_testbed.signals import X2_SIGNALS, X_COLUMNS, SignalTrackerV2, round_signals  # noqa: E402
 
 # ----------------------------------------------------------------------------- constants
@@ -5813,7 +5816,7 @@ SIGNALS = list(X_COLUMNS) + [f"x2_{s}" for s in X2_SIGNALS]  # the 25 xp8 signal
 INPUTS = SIGNALS + ["x_val_acc_pre"]
 ATTACKS = ("none", "corner", "patch", "flip")
 PLANS = ("", "on", "off", "on30")
-DEFENSES = ("clipnoise", "krum")  # what W = 1 means: main setting, and the robust-aggregation comparison
+DEFENSES = ("clipnoise", "krum", "multikrum")  # what W = 1 means: main setting, robust-aggregation comparisons
 GT_ON_BLOCKS = 30      # plan "on30": defend this many blocks from plan_start, then off
 
 CIFAR_MEAN = torch.tensor([0.4914, 0.4822, 0.4465]).view(1, 3, 1, 1)
@@ -5927,6 +5930,14 @@ def stamp(x: torch.Tensor, trigger: str) -> torch.Tensor:
     return x
 
 
+def prepare_cifar() -> None:
+    """Download CIFAR-10 once, in the calling process. Call it before starting parallel runs: runs that download
+    it at the same time corrupt each other's copy ("pickle data was truncated", pilot stage D on Kaggle)."""
+    from torchvision import datasets
+    for train in (True, False):
+        datasets.CIFAR10(str(DATA_ROOT), train=train, download=True)
+
+
 @lru_cache(maxsize=2)
 def load_cifar(device: str) -> Cifar:
     from torchvision import datasets
@@ -6038,12 +6049,15 @@ class FlatModel:
 def aggregate(grads: torch.Tensor, defend: int, C: float, sigma: float, noise: torch.Tensor,
               defense: str = "clipnoise") -> torch.Tensor:
     """W = 0: mean of the worker gradients. W = 1, clipnoise: clip each to norm C, average, add noise * sigma * C / n.
-    W = 1, krum: the krum library's Krum with f = F_ASSUMED (one worker's gradient; the noise is not used)."""
+    W = 1, krum: the krum library's Krum with f = F_ASSUMED (one worker's gradient); multikrum: the library's
+    Multi-Krum (average of the m = n - 2f - 3 best). The noise is used by clipnoise only."""
     if not defend:
         return grads.mean(0)
     n = grads.shape[0]
     if defense == "krum":
         return Krum.aggregate(grads, n=n, f=F_ASSUMED)
+    if defense == "multikrum":  # library default m = n - 2f - 3 (= 7 for n = 16, f = 3): average of the m best
+        return MultiKrum.aggregate(grads, n=n, f=F_ASSUMED)
     scale = (C / grads.norm(dim=1, keepdim=True).clamp_min(1e-12)).clamp(max=1.0)
     return (grads * scale).mean(0) + noise * (sigma * C / n)
 
@@ -6193,6 +6207,9 @@ Stage D (pilot 2, 17 runs, after A and B showed that clip + noise does not stop 
     sigma in {0, 0.03, 0.1}: 12 runs;
   * Krum (f = 3) always on, as the robust-aggregation comparison: none, strong, medium, weak, c2of8: 5 runs.
   Seed 0, as stages A and B: paired with them (stage A gives the undefended none / strong / medium / weak).
+Stage D2 (17 runs): plain Krum broke training, so: the 12 clip + noise runs of stage D again (9 had failed on a
+download race; the 3 others are repeated as a reproducibility check) + Multi-Krum (m = 7) on the 5 Krum conditions.
+    ../.venv/Scripts/python xp9/pilot9.py --stage D2 --jobs 4
 The same seed gives the same initialisation, data stream and defense noise in every stage, condition, sigma and p,
 so comparisons across them are paired. p = 1 is used here only, to calibrate sigma; the logged data use
 p in {0, 0.1, 0.2, 0.3, 0.5}.
@@ -6247,7 +6264,7 @@ SIGMAS = (0.0, 0.01, 0.03, 0.1, 0.3)
 SIGMAS_D = (0.0, 0.03, 0.1)
 KRUM_D = ("none", "strong", "medium", "weak", "c2of8")
 P_C = (0.1, 0.2, 0.3, 0.5)
-SEEDS = {"A": (0, 1), "B": (0,), "C": (0, 1), "D": (0,)}
+SEEDS = {"A": (0, 1), "B": (0,), "C": (0, 1), "D": (0,), "D2": (0,)}
 RES = ROOT / "results" / "xp9" / "pilot"
 
 
@@ -6261,7 +6278,7 @@ def _run(stage: str, cond: str, i: int, p: float, sigma: float, smoke: bool, def
             c.update(onset=2, end=7 if c["end"] == X.N_BLOCKS - 1 else 5)
     seed = SEED0 + i
     fine = (stage == "A") if fine is None else fine
-    name = f"{stage}_{cond}_s{i}_p{p:g}_sg{sigma:g}" + ("_krum" if defense == "krum" else "")
+    name = f"{stage}_{cond}_s{i}_p{p:g}_sg{sigma:g}" + ("" if defense == "clipnoise" else f"_{defense}")
     return X.Run9(run=name, seed=seed, p=p,
                   schedule_seed=7_000_000 + 1_000 * i + int(round(p * 100)), sigma=sigma,
                   fine=fine and c["attack"] != "none", stage=stage, condition=cond, defense=defense, **c, **over)
@@ -6277,6 +6294,9 @@ def plan(stage: str, sigma: float | None = None, smoke: bool = False) -> list[X.
                 out += [_run("D", cond, i, 1.0, s, smoke) for s in SIGMAS_D]
             out += [_run("D", cond, i, 1.0, 0.0, smoke, defense="krum") for cond in KRUM_D]
         return out
+    if stage == "D2":  # stage D again with Multi-Krum: its 12 clip + noise runs (same names, stage "D") + Multi-Krum
+        out = [r for r in plan("D", smoke=smoke) if r.defense == "clipnoise"]
+        return out + [_run("D", cond, i, 1.0, 0.0, smoke, defense="multikrum") for i in seeds for cond in KRUM_D]
     for cond in STAGE_ABC:
         for i in seeds:
             if stage == "A":
@@ -6330,7 +6350,7 @@ def merge(out: Path) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--stage", choices=["A", "B", "C", "D"], default="A")
+    ap.add_argument("--stage", choices=["A", "B", "C", "D", "D2"], default="A")
     ap.add_argument("--sigma", type=float, default=None, help="stage C: the sigma chosen from stage B")
     ap.add_argument("--jobs", type=int, default=1)
     ap.add_argument("--out", type=Path, default=None)
@@ -6358,6 +6378,8 @@ def main() -> None:
     status_file = out / "jobs.csv"
     status = pd.read_csv(status_file).to_dict("records") if status_file.exists() else []
     t0 = time.time()
+    if todo and not args.synthetic:
+        X.prepare_cifar()  # once, before the parallel runs (they must not download it at the same time)
     with ProcessPoolExecutor(max_workers=args.jobs, mp_context=get_context("spawn")) as pool:
         futs = {pool.submit(run_one, r, str(out), args.synthetic) for r in todo}
         done_n = 0
@@ -6779,6 +6801,8 @@ def main() -> None:
     t0 = time.time()
     deadline = t0 + 3600 * args.max_hours if args.max_hours else float("inf")
     queue = list(todo)
+    if todo and not args.synthetic:
+        X.prepare_cifar()  # once, before the parallel runs (they must not download it at the same time)
     with ProcessPoolExecutor(max_workers=args.jobs, mp_context=get_context("spawn")) as pool:
         futs = set()
         done_n = 0
@@ -7098,6 +7122,30 @@ def test_pilot_plan_d():
     assert all(r.n_attackers == 1 and r.end == X.N_BLOCKS - 1 for r in D if r.condition in P.WEAKER)
     assert [r.k_poisoned for r in off] == [1, 2, 2]
     assert {r.seed for r in D} == {P.SEED0}
+
+
+def test_aggregate_multikrum():
+    g = torch.randn(16, 50, generator=torch.Generator().manual_seed(1))
+    g[13:] += 10.0  # 3 outliers
+    out = X.aggregate(g, 1, 1.0, 0.5, torch.randn(50), "multikrum")
+    # the average of m = n - 2f - 3 = 7 honest gradients, no noise: equal to the mean of some 7 of the 13 honest ones
+    from itertools import combinations
+
+    from krum.primitives.aggregators.multikrum import MultiKrum
+    honest = g[:13]
+    order = (honest - out).norm(dim=1).argsort()
+    assert any(torch.allclose(out, honest[list(c)].mean(0), atol=1e-5) for c in combinations(order[:10].tolist(), 7))
+    assert torch.equal(out, MultiKrum.aggregate(g, n=16, f=3))
+
+
+def test_pilot_plan_d2():
+    D, D2 = P.plan("D"), P.plan("D2")
+    clip = [r for r in D if r.defense == "clipnoise"]
+    assert len(D2) == 17 and [r.run for r in D2[:12]] == [r.run for r in clip]
+    mk = D2[12:]
+    assert all(r.defense == "multikrum" and r.p == 1 and r.stage == "D" for r in mk)
+    assert [r.condition for r in mk] == list(P.KRUM_D) and all(r.run.endswith("_multikrum") for r in mk)
+    assert not {r.run for r in mk} & {r.run for r in D}
 __CPC_DP_EOF__
 cat > cpc/__init__.py <<'__CPC_DP_EOF__'
 """Causal CPC for 'when to defend' (CPC_DP). Reuses the GRU_mnist testbed and data pipeline unchanged.
@@ -45735,7 +45783,7 @@ run_xp8_learn() {
   echo "== saved $(dirname "$WORK")/$name.zip"
 }
 
-run_xp9() {  # $1 = A | B | C | D: the xp9 pilot stages (CIFAR-10, ConvNet)
+run_xp9() {  # $1 = A | B | C | D | D2: the xp9 pilot stages (CIFAR-10, ConvNet)
   local args=(--stage "$1") out=results/xp9/pilot name=xp9_pilot_$1
   if [ "$1" = "C" ]; then
     if [ -z "${XP9_SIGMA:-}" ]; then echo "stage C needs XP9_SIGMA=<sigma chosen from stage B>" >&2; exit 1; fi
@@ -45776,6 +45824,7 @@ case "$STAGE" in
   xp9_B) run_xp9 B ;;
   xp9_C) run_xp9 C ;;
   xp9_D) run_xp9 D ;;
+  xp9_D2) run_xp9 D2 ;;
   xp9_data) run_xp9_data ;;
 esac
 echo "== done in $((SECONDS / 60)) min"

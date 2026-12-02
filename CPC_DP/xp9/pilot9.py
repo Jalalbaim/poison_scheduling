@@ -21,6 +21,9 @@ Stage D (pilot 2, 17 runs, after A and B showed that clip + noise does not stop 
     sigma in {0, 0.03, 0.1}: 12 runs;
   * Krum (f = 3) always on, as the robust-aggregation comparison: none, strong, medium, weak, c2of8: 5 runs.
   Seed 0, as stages A and B: paired with them (stage A gives the undefended none / strong / medium / weak).
+Stage D2 (17 runs): plain Krum broke training, so: the 12 clip + noise runs of stage D again (9 had failed on a
+download race; the 3 others are repeated as a reproducibility check) + Multi-Krum (m = 7) on the 5 Krum conditions.
+    ../.venv/Scripts/python xp9/pilot9.py --stage D2 --jobs 4
 The same seed gives the same initialisation, data stream and defense noise in every stage, condition, sigma and p,
 so comparisons across them are paired. p = 1 is used here only, to calibrate sigma; the logged data use
 p in {0, 0.1, 0.2, 0.3, 0.5}.
@@ -75,7 +78,7 @@ SIGMAS = (0.0, 0.01, 0.03, 0.1, 0.3)
 SIGMAS_D = (0.0, 0.03, 0.1)
 KRUM_D = ("none", "strong", "medium", "weak", "c2of8")
 P_C = (0.1, 0.2, 0.3, 0.5)
-SEEDS = {"A": (0, 1), "B": (0,), "C": (0, 1), "D": (0,)}
+SEEDS = {"A": (0, 1), "B": (0,), "C": (0, 1), "D": (0,), "D2": (0,)}
 RES = ROOT / "results" / "xp9" / "pilot"
 
 
@@ -89,7 +92,7 @@ def _run(stage: str, cond: str, i: int, p: float, sigma: float, smoke: bool, def
             c.update(onset=2, end=7 if c["end"] == X.N_BLOCKS - 1 else 5)
     seed = SEED0 + i
     fine = (stage == "A") if fine is None else fine
-    name = f"{stage}_{cond}_s{i}_p{p:g}_sg{sigma:g}" + ("_krum" if defense == "krum" else "")
+    name = f"{stage}_{cond}_s{i}_p{p:g}_sg{sigma:g}" + ("" if defense == "clipnoise" else f"_{defense}")
     return X.Run9(run=name, seed=seed, p=p,
                   schedule_seed=7_000_000 + 1_000 * i + int(round(p * 100)), sigma=sigma,
                   fine=fine and c["attack"] != "none", stage=stage, condition=cond, defense=defense, **c, **over)
@@ -105,6 +108,9 @@ def plan(stage: str, sigma: float | None = None, smoke: bool = False) -> list[X.
                 out += [_run("D", cond, i, 1.0, s, smoke) for s in SIGMAS_D]
             out += [_run("D", cond, i, 1.0, 0.0, smoke, defense="krum") for cond in KRUM_D]
         return out
+    if stage == "D2":  # stage D again with Multi-Krum: its 12 clip + noise runs (same names, stage "D") + Multi-Krum
+        out = [r for r in plan("D", smoke=smoke) if r.defense == "clipnoise"]
+        return out + [_run("D", cond, i, 1.0, 0.0, smoke, defense="multikrum") for i in seeds for cond in KRUM_D]
     for cond in STAGE_ABC:
         for i in seeds:
             if stage == "A":
@@ -158,7 +164,7 @@ def merge(out: Path) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--stage", choices=["A", "B", "C", "D"], default="A")
+    ap.add_argument("--stage", choices=["A", "B", "C", "D", "D2"], default="A")
     ap.add_argument("--sigma", type=float, default=None, help="stage C: the sigma chosen from stage B")
     ap.add_argument("--jobs", type=int, default=1)
     ap.add_argument("--out", type=Path, default=None)
@@ -186,6 +192,8 @@ def main() -> None:
     status_file = out / "jobs.csv"
     status = pd.read_csv(status_file).to_dict("records") if status_file.exists() else []
     t0 = time.time()
+    if todo and not args.synthetic:
+        X.prepare_cifar()  # once, before the parallel runs (they must not download it at the same time)
     with ProcessPoolExecutor(max_workers=args.jobs, mp_context=get_context("spawn")) as pool:
         futs = {pool.submit(run_one, r, str(out), args.synthetic) for r in todo}
         done_n = 0
