@@ -36,6 +36,12 @@ The same seed gives the same initialisation, data stream and defense noise in ev
 so comparisons across them are paired. p = 1 is used here only, to calibrate sigma; the logged data use
 p in {0, 0.1, 0.2, 0.3, 0.5}.
 
+Stage C2 (12 runs): the random rule with the chosen defense (Multi-Krum m = 7), as in the logged data:
+    ../.venv/Scripts/python xp9/pilot9.py --stage C2 --jobs 4
+  c8of8_3 (stopped by Multi-Krum), c2of8 (not stopped), none; each at p in {0.1, 0.2, 0.3, 0.5}. With the existing
+  p = 0 (off) and p = 1 (always on) runs of the same seed: does the outcome vary with p, and does a backdoor that
+  got in during an off block go away during the following defended blocks?
+
 Output (results/xp9/pilot/ by default): runs/<run>.parquet (one row per block), runs/<run>.json (summary),
 runs/<run>_fine.parquet (stage A: attack success every 5 steps after the onset), then merged files
 blocks.parquet, runs.csv, fine.parquet and jobs.csv (status). Re-running a stage skips finished runs.
@@ -98,9 +104,10 @@ SIGMAS_D = (0.0, 0.03, 0.1)
 KRUM_D = ("none", "strong", "medium", "weak", "c2of8")
 HEAVY = ("c8of8_1", "c8of8_3", "p8of8_3", "f8of8_3", "c4of8_3")
 MK = ("multikrum", "multikrum13")
+C2_CONDS = ("c8of8_3", "c2of8", "none")
 RECOVER_AT = 200  # stage D3 recovery runs: defended on blocks 0..199, then off
 P_C = (0.1, 0.2, 0.3, 0.5)
-SEEDS = {"A": (0, 1), "B": (0,), "C": (0, 1), "D": (0,), "D2": (0,), "D3": (0,)}
+SEEDS = {"A": (0, 1), "B": (0,), "C": (0, 1), "D": (0,), "D2": (0,), "D3": (0,), "C2": (0,)}
 RES = ROOT / "results" / "xp9" / "pilot"
 
 
@@ -137,6 +144,9 @@ def plan(stage: str, sigma: float | None = None, smoke: bool = False) -> list[X.
     if stage == "D2":  # stage D again with Multi-Krum: its 12 clip + noise runs (same names, stage "D") + Multi-Krum
         out = [r for r in plan("D", smoke=smoke) if r.defense == "clipnoise"]
         return out + [_run("D", cond, i, 1.0, 0.0, smoke, defense="multikrum") for i in seeds for cond in KRUM_D]
+    if stage == "C2":  # the random rule with Multi-Krum m = 7
+        return [_run("C2", cond, i, p, 0.0, smoke, defense="multikrum") for i in seeds for cond in C2_CONDS
+                for p in P_C]
     if stage == "D3":  # heavy poisoning: off and both Multi-Krums; m = 13 on none / strong; recovery after switch-off
         for i in seeds:
             for cond in HEAVY:
@@ -198,7 +208,7 @@ def merge(out: Path) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--stage", choices=["A", "B", "C", "D", "D2", "D3"], default="A")
+    ap.add_argument("--stage", choices=["A", "B", "C", "C2", "D", "D2", "D3"], default="A")
     ap.add_argument("--sigma", type=float, default=None, help="stage C: the sigma chosen from stage B")
     ap.add_argument("--jobs", type=int, default=1)
     ap.add_argument("--out", type=Path, default=None)

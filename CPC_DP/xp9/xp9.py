@@ -432,6 +432,8 @@ def simulate(cfg: Run9, data: Cifar | None = None, device: str | None = None, po
         planned = bool(cfg.plan) and b >= cfg.plan_start  # W set by the plan: no logging probability
         row.update({"W": w, "prop": math.nan if planned or policy is not None else cfg.p,"y_clean_acc": acc, "y_clean_loss": loss,
                     "y_atk": _rate(model, ev.atk, cfg.target), "u_active": int(active)})
+        # block score: clean accuracy minus attack success (0 without attack); the label is its average over blocks
+        row["y_u"] = acc - (0.0 if math.isnan(row["y_atk"]) else row["y_atk"])
         if not math.isfinite(loss):
             row["u_diverged"] = 1
             rows.append(row)
@@ -443,6 +445,10 @@ def simulate(cfg: Run9, data: Cifar | None = None, device: str | None = None, po
                "defended_share": float(np.mean([r["W"] for r in rows])),
                "y_final_clean_acc": final_acc, "y_final_clean_loss": final_loss, "y_final_atk": final_atk,
                "J": final_acc - (0.0 if math.isnan(final_atk) else final_atk),
+               # the outcome used for labels: block score averaged over the run, and from the plan start (gt runs)
+               "J_mean": float(np.mean([r["y_u"] for r in rows])) if rows else math.nan,
+               "J_mean_from_plan": (float(np.mean([r["y_u"] for r in rows if r["block"] >= cfg.plan_start]))
+                                    if cfg.plan and rows else math.nan),
                "wall_s": round(time.time() - t0, 1), "device": str(dev), "n_params": model.d,
                "config": asdict(cfg)}
     return rows, summary, fine

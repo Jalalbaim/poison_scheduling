@@ -1,9 +1,15 @@
 """xp9 data: the 720 logged runs (random, recorded defense) + 132 ground-truth runs on the test setups.
 
-    ../.venv/Scripts/python xp9/data9.py --sigma 0.03 --list                       # plan and counts, run nothing
-    ../.venv/Scripts/python xp9/data9.py --sigma 0.03 --part 1 --parts 4 --jobs 3  # one Kaggle session (1/4)
-    ../.venv/Scripts/python xp9/data9.py --sigma 0.03 --smoke --synthetic          # tiny runs on random data
-    ../.venv/Scripts/python xp9/data9.py --merge                                   # rebuild the merged files
+    ../.venv/Scripts/python xp9/data9.py --list                       # plan and counts, run nothing
+    ../.venv/Scripts/python xp9/data9.py --part 1 --parts 6 --jobs 4  # one Kaggle session (1/6)
+    ../.venv/Scripts/python xp9/data9.py --smoke --synthetic          # tiny runs on random data
+    ../.venv/Scripts/python xp9/data9.py --merge                      # rebuild the merged files
+
+Defense (W_b = 1): Multi-Krum, f = 3, m = 7 (the library default n - 2f - 3), chosen by the pilot (stages D-D3):
+it stops fully poisoned workers (<= 3 attackers) and costs ~0.13 clean accuracy while on; off, the accuracy
+comes back within ~50 blocks. Outcome for labels: the block score y_u = clean accuracy - attack success,
+averaged over blocks (J_mean; from the plan start for ground-truth runs: J_mean_from_plan), not the final value
+(both the backdoor and the defense cost fade once they stop).
 
 Setups (manifest.csv, one row each). A setup = one seed + one attack draw, shared by its 5 logged runs:
   * 24 attack configurations x 4 seeds = 96 attacked setups; 48 no-attack setups.
@@ -50,6 +56,7 @@ SEED0 = 950_000
 P_LOG = (0.0, 0.1, 0.2, 0.3, 0.5)
 N_SEEDS, N_NONE = 4, 48
 GT_BASE_P = 0.2
+DEFENSE = "multikrum"  # m = 7
 SHORT, LONG = 30, 120
 ATTACKERS = (1, 3, 5)
 SPLIT = {0: "train", 1: "train", 2: "val", 3: "test"}
@@ -93,7 +100,7 @@ def setups() -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def _cfg(s, p: float, sigma: float, stage: str, plan: str = "", smoke: bool = False) -> X.Run9:
+def _cfg(s, p: float, stage: str, plan: str = "", smoke: bool = False) -> X.Run9:
     attacked = s["attack"] != "none"
     onset, end, start = int(s["onset"]), int(s["end"]), int(s["gt_start"])
     over = {}
@@ -105,29 +112,28 @@ def _cfg(s, p: float, sigma: float, stage: str, plan: str = "", smoke: bool = Fa
     i = int(s["setup"])
     name = f"{stage}_s{i:03d}_p{p:g}" + (f"_{plan}{start}" if plan else "")
     return X.Run9(run=name, seed=int(s["seed"]), p=p, schedule_seed=8_000_000 + 1_000 * i + int(round(p * 100)),
-                  sigma=sigma, attack=s["attack"], poison_frac=float(s["poison_frac"]),
+                  sigma=0.0, defense=DEFENSE, attack=s["attack"], poison_frac=float(s["poison_frac"]),
                   n_attackers=int(s["n_attackers"]), target=int(s["target"]), flip_source=int(s["flip_source"]),
                   onset=onset if attacked else -1, end=end if attacked else -1, stage=stage,
                   condition=s["config"], plan=plan, plan_start=start if plan else -1, **over)
 
 
-def plan(sigma: float, smoke: bool = False) -> tuple[pd.DataFrame, list[X.Run9]]:
+def plan(smoke: bool = False) -> tuple[pd.DataFrame, list[X.Run9]]:
     s = setups()
     if smoke:  # the test setup of one configuration per family + one no-attack test setup
         test = s[s.split == "test"]
         pick = [test[test.attack == a].index[0] for a in ("corner", "patch", "flip", "none")]
         s = s.loc[pick]
-    runs = [_cfg(r, p, sigma, "logged", smoke=smoke) for _, r in s.iterrows() for p in P_LOG]
+    runs = [_cfg(r, p, "logged", smoke=smoke) for _, r in s.iterrows() for p in P_LOG]
     for _, r in s[s.split == "test"].iterrows():
-        runs.append(_cfg(r, 1.0, sigma, "gt", smoke=smoke))                       # always on
+        runs.append(_cfg(r, 1.0, "gt", smoke=smoke))                       # always on
         plans = ("on", "off", "on30") if r["attack"] != "none" else ("on", "off")
-        runs += [_cfg(r, GT_BASE_P, sigma, "gt", pl, smoke) for pl in plans]
+        runs += [_cfg(r, GT_BASE_P, "gt", pl, smoke) for pl in plans]
     return s, runs
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--sigma", type=float, default=None, help="defense noise chosen by the pilot (required to run)")
     ap.add_argument("--part", type=int, default=1)
     ap.add_argument("--parts", type=int, default=1, help="split the runs over this many sessions (round robin)")
     ap.add_argument("--jobs", type=int, default=1)
@@ -143,11 +149,9 @@ def main() -> None:
         P.merge(out)
         print(f"merged {out}")
         return
-    if args.sigma is None:
-        ap.error("--sigma is required (the value chosen by the pilot)")
     if not 1 <= args.part <= args.parts:
         ap.error("need 1 <= --part <= --parts")
-    man, runs = plan(args.sigma, args.smoke)
+    man, runs = plan(args.smoke)
     mine = runs[args.part - 1::args.parts]
     n_log = sum(r.stage == "logged" for r in runs)
     print(f"{len(man)} setups ({man.split.value_counts().to_dict()}); {len(runs)} runs = {n_log} logged + "

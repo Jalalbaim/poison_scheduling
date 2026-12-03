@@ -71,7 +71,7 @@ run_xp8_learn() {
   echo "== saved $(dirname "$WORK")/$name.zip"
 }
 
-run_xp9() {  # $1 = A | B | C | D | D2 | D3: the xp9 pilot stages (CIFAR-10, ConvNet)
+run_xp9() {  # $1 = A | B | C | C2 | D | D2 | D3: the xp9 pilot stages (CIFAR-10, ConvNet)
   local args=(--stage "$1") out=results/xp9/pilot name=xp9_pilot_$1
   if [ "$1" = "C" ]; then
     if [ -z "${XP9_SIGMA:-}" ]; then echo "stage C needs XP9_SIGMA=<sigma chosen from stage B>" >&2; exit 1; fi
@@ -86,12 +86,11 @@ run_xp9() {  # $1 = A | B | C | D | D2 | D3: the xp9 pilot stages (CIFAR-10, Con
 }
 
 run_xp9_data() {  # the full xp9 data, one part per session
-  if [ -z "${XP9_SIGMA:-}" ]; then echo "xp9_data needs XP9_SIGMA=<sigma chosen by the pilot>" >&2; exit 1; fi
   local part=${XP9_PART:-1} parts=${XP9_PARTS:-1} out=results/xp9/data
-  local args=(--sigma "$XP9_SIGMA" --part "$part" --parts "$parts" --max-hours "${XP9_HOURS:-11}")
+  local args=(--part "$part" --parts "$parts" --max-hours "${XP9_HOURS:-11}")
   local name=xp9_data_part${part}of${parts}
   if [ "${CPC_SMOKE:-0}" = "1" ]; then args+=(--smoke); out=results/xp9/data_smoke; name=xp9_data_smoke; fi
-  echo "== xp9 data, part $part of $parts, sigma $XP9_SIGMA"
+  echo "== xp9 data (Multi-Krum m = 7), part $part of $parts"
   "$PY" -u data9.py "${args[@]}" --jobs "$JOBS"
   # blocks.parquet is left out (rebuilt locally with data9.py --merge from runs/)
   (cd "$WORK" && rm -f "$WORK/../$name.zip" && zip -qr "$WORK/../$name.zip" "$out" -x "*/blocks.parquet")
@@ -114,6 +113,7 @@ case "$STAGE" in
   xp9_D) run_xp9 D ;;
   xp9_D2) run_xp9 D2 ;;
   xp9_D3) run_xp9 D3 ;;
+  xp9_C2) run_xp9 C2 ;;
   xp9_data) run_xp9_data ;;
 esac
 echo "== done in $((SECONDS / 60)) min"

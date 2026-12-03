@@ -30,10 +30,12 @@
 #                                        #   -> xp9_pilot_D2.zip (unzip into results/xp9/pilot, then merge + analyse)
 #     !bash run_kaggle_cpc.sh xp9_D3     # xp9 pilot 3: heavy poisoning (off / Multi-Krum m = 7 / m = 13), m = 13 on
 #                                        #   none and strong, recovery after switch-off, 19 runs -> xp9_pilot_D3.zip
+#     !bash run_kaggle_cpc.sh xp9_C2     # xp9 pilot: random rule with Multi-Krum m = 7, p in {0.1..0.5}, 12 runs
+#                                        #   -> xp9_pilot_C2.zip (unzip into results/xp9/pilot, then merge + analyse)
 #   Run the three xp9 stages in the same session (same WORK): each re-merges every finished run, so the report
 #   of the last stage covers all of them. See notes/05_xp9_setup.md.
-#     XP9_SIGMA=0.03 XP9_PART=1 XP9_PARTS=4 bash run_kaggle_cpc.sh xp9_data
-#                                        # xp9 full data: 720 logged runs + 132 ground-truth runs, split in XP9_PARTS
+#     XP9_PART=1 XP9_PARTS=6 bash run_kaggle_cpc.sh xp9_data
+#                                        # xp9 full data (Multi-Krum m = 7): 720 logged runs + 132 ground-truth runs, split in XP9_PARTS
 #                                        #   sessions (round robin); this session runs part XP9_PART
 #                                        #   -> xp9_data_part<k>.zip. Stops launching runs after XP9_HOURS.
 #
@@ -47,7 +49,7 @@
 #     CPC_SMOKE=1     tiny version (a few runs of 30 blocks; xp8: 6 setups of 40 steps): checks the pipeline end to end
 #     XP8_BUDGET_H=11 xp8: hours after which no new job starts (finished jobs are always zipped)
 #     XP8_DATA=/path  xp8_learn: folder holding part1/ and part2/ (default: searched in /kaggle/input)
-#     XP9_SIGMA=0.03  xp9_C, xp9_data: the sigma chosen by the pilot (required)
+#     XP9_SIGMA=0.03  xp9_C: the clip + noise sigma (old pilot stage)
 #     XP9_PART=1 XP9_PARTS=4   xp9_data: which part this session runs, out of how many (default 1 of 1)
 #     XP9_HOURS=11    xp9_data: hours after which no new run starts (finished runs are always zipped)
 #
@@ -57,7 +59,7 @@
 set -euo pipefail
 
 STAGE="${1:-xp6_eval}"
-case "$STAGE" in xp6_eval|xp7_a|xp7_b|xp7_twins|xp7_deploy|xp8_1|xp8_2|xp8_learn|xp9_A|xp9_B|xp9_C|xp9_D|xp9_D2|xp9_D3|xp9_data) ;; *) echo "usage: $0 [xp6_eval|xp7_a|xp7_b|xp7_twins|xp7_deploy|xp8_1|xp8_2|xp8_learn|xp9_A|xp9_B|xp9_C|xp9_D|xp9_D2|xp9_D3|xp9_data]"; exit 2;; esac
+case "$STAGE" in xp6_eval|xp7_a|xp7_b|xp7_twins|xp7_deploy|xp8_1|xp8_2|xp8_learn|xp9_A|xp9_B|xp9_C|xp9_D|xp9_D2|xp9_D3|xp9_C2|xp9_data) ;; *) echo "usage: $0 [xp6_eval|xp7_a|xp7_b|xp7_twins|xp7_deploy|xp8_1|xp8_2|xp8_learn|xp9_A|xp9_B|xp9_C|xp9_D|xp9_D2|xp9_D3|xp9_C2|xp9_data]"; exit 2;; esac
 if [ -d /kaggle/working ]; then DEFAULT_WORK=/kaggle/working/testbed; else DEFAULT_WORK="$PWD/testbed"; fi
 WORK="${WORK:-$DEFAULT_WORK}"
 JOBS="${JOBS:-$(nproc)}"

@@ -266,3 +266,27 @@ the Krum setting, and σ.
     equal the stage D2 always-on run before block 200 (same seed).
 - Analysis: section 6 adds "blocks to 0.5" (break-through time); new section 7 (`analysis/recovery.csv`).
 - Kaggle: `!bash run_kaggle_cpc.sh xp9_D3` (~80 min) → `xp9_pilot_D3.zip`.
+
+### Stage D3 results (2026-12-03)
+- All 19 runs finished. The m = 7 recovery run equals the always-on run before block 200 exactly.
+- Attack success during the window (off / Multi-Krum m = 7 / m = 13):
+  corner 8/8 ×1: 0.98 / 0.03 / 0.03; corner 8/8 ×3: 0.99 / 0.03 / 0.60 (m = 13 breaks after 155 blocks);
+  patch 8/8 ×3: 0.98 / 0.03 / 0.02; flip 8/8 ×3: 0.81 / 0.13 / 0.08; corner 4/8 ×3: 0.98 / 0.96 / 0.97;
+  strong (corner 8/8 ×5): 0.99 / 0.75 (holds 100 blocks) / 0.99.
+- Accuracy cost with no attack: m = 7: 0.135; m = 13: 0.018.
+- Recovery: after switching m = 7 off at block 200, accuracy goes 0.60 → 0.70 in 5 blocks and reaches the
+  undefended level (~0.73–0.75) by block 250. Switching off is safe.
+- Reading: Multi-Krum stops fully poisoned workers (≤ 3 attackers), not half-poisoned ones. m = 13 is almost
+  free, so "always on" would be near optimal and the timing question disappears; m = 7 has a real cost (0.135)
+  and stops more (3 attackers for the whole run, 5 attackers for 100 blocks): the trade-off the controller needs.
+
+### Decisions of 2026-12-03
+- **Defense: Multi-Krum, f = 3, m = 7** (replaces clip + noise). `data9.py` no longer takes `--sigma`.
+- **Outcome: block score averaged over blocks**, y_u = clean accuracy − attack success (0 without attack), logged
+  on every block row; run summary `J_mean` (all blocks) and `J_mean_from_plan` (ground-truth runs, from b0).
+  The final value is kept (`J`) but not used: the backdoor and the defense cost both fade once they stop.
+- Attack list and the 852-run plan unchanged.
+- **Stage C2 (12 runs) before the full data**: the random rule with Multi-Krum m = 7, p ∈ {0.1, 0.2, 0.3, 0.5}, on
+  c8of8_3 / c2of8 / none (seed 0; p = 0 and p = 1 from stages A, D, D3). Analysis sections 8 and 8b
+  (`analysis/rate_multikrum.csv`). Kaggle: `!bash run_kaggle_cpc.sh xp9_C2` (~1 h) → `xp9_pilot_C2.zip`.
+- Full data afterwards: `XP9_PART=k XP9_PARTS=6 bash run_kaggle_cpc.sh xp9_data` (k = 1..6).

@@ -30,10 +30,12 @@
 #                                        #   -> xp9_pilot_D2.zip (unzip into results/xp9/pilot, then merge + analyse)
 #     !bash run_kaggle_cpc.sh xp9_D3     # xp9 pilot 3: heavy poisoning (off / Multi-Krum m = 7 / m = 13), m = 13 on
 #                                        #   none and strong, recovery after switch-off, 19 runs -> xp9_pilot_D3.zip
+#     !bash run_kaggle_cpc.sh xp9_C2     # xp9 pilot: random rule with Multi-Krum m = 7, p in {0.1..0.5}, 12 runs
+#                                        #   -> xp9_pilot_C2.zip (unzip into results/xp9/pilot, then merge + analyse)
 #   Run the three xp9 stages in the same session (same WORK): each re-merges every finished run, so the report
 #   of the last stage covers all of them. See notes/05_xp9_setup.md.
-#     XP9_SIGMA=0.03 XP9_PART=1 XP9_PARTS=4 bash run_kaggle_cpc.sh xp9_data
-#                                        # xp9 full data: 720 logged runs + 132 ground-truth runs, split in XP9_PARTS
+#     XP9_PART=1 XP9_PARTS=6 bash run_kaggle_cpc.sh xp9_data
+#                                        # xp9 full data (Multi-Krum m = 7): 720 logged runs + 132 ground-truth runs, split in XP9_PARTS
 #                                        #   sessions (round robin); this session runs part XP9_PART
 #                                        #   -> xp9_data_part<k>.zip. Stops launching runs after XP9_HOURS.
 #
@@ -47,7 +49,7 @@
 #     CPC_SMOKE=1     tiny version (a few runs of 30 blocks; xp8: 6 setups of 40 steps): checks the pipeline end to end
 #     XP8_BUDGET_H=11 xp8: hours after which no new job starts (finished jobs are always zipped)
 #     XP8_DATA=/path  xp8_learn: folder holding part1/ and part2/ (default: searched in /kaggle/input)
-#     XP9_SIGMA=0.03  xp9_C, xp9_data: the sigma chosen by the pilot (required)
+#     XP9_SIGMA=0.03  xp9_C: the clip + noise sigma (old pilot stage)
 #     XP9_PART=1 XP9_PARTS=4   xp9_data: which part this session runs, out of how many (default 1 of 1)
 #     XP9_HOURS=11    xp9_data: hours after which no new run starts (finished runs are always zipped)
 #
@@ -57,7 +59,7 @@
 set -euo pipefail
 
 STAGE="${1:-xp6_eval}"
-case "$STAGE" in xp6_eval|xp7_a|xp7_b|xp7_twins|xp7_deploy|xp8_1|xp8_2|xp8_learn|xp9_A|xp9_B|xp9_C|xp9_D|xp9_D2|xp9_D3|xp9_data) ;; *) echo "usage: $0 [xp6_eval|xp7_a|xp7_b|xp7_twins|xp7_deploy|xp8_1|xp8_2|xp8_learn|xp9_A|xp9_B|xp9_C|xp9_D|xp9_D2|xp9_D3|xp9_data]"; exit 2;; esac
+case "$STAGE" in xp6_eval|xp7_a|xp7_b|xp7_twins|xp7_deploy|xp8_1|xp8_2|xp8_learn|xp9_A|xp9_B|xp9_C|xp9_D|xp9_D2|xp9_D3|xp9_C2|xp9_data) ;; *) echo "usage: $0 [xp6_eval|xp7_a|xp7_b|xp7_twins|xp7_deploy|xp8_1|xp8_2|xp8_learn|xp9_A|xp9_B|xp9_C|xp9_D|xp9_D2|xp9_D3|xp9_C2|xp9_data]"; exit 2;; esac
 if [ -d /kaggle/working ]; then DEFAULT_WORK=/kaggle/working/testbed; else DEFAULT_WORK="$PWD/testbed"; fi
 WORK="${WORK:-$DEFAULT_WORK}"
 JOBS="${JOBS:-$(nproc)}"
@@ -6173,6 +6175,8 @@ def simulate(cfg: Run9, data: Cifar | None = None, device: str | None = None, po
         planned = bool(cfg.plan) and b >= cfg.plan_start  # W set by the plan: no logging probability
         row.update({"W": w, "prop": math.nan if planned or policy is not None else cfg.p,"y_clean_acc": acc, "y_clean_loss": loss,
                     "y_atk": _rate(model, ev.atk, cfg.target), "u_active": int(active)})
+        # block score: clean accuracy minus attack success (0 without attack); the label is its average over blocks
+        row["y_u"] = acc - (0.0 if math.isnan(row["y_atk"]) else row["y_atk"])
         if not math.isfinite(loss):
             row["u_diverged"] = 1
             rows.append(row)
@@ -6184,6 +6188,10 @@ def simulate(cfg: Run9, data: Cifar | None = None, device: str | None = None, po
                "defended_share": float(np.mean([r["W"] for r in rows])),
                "y_final_clean_acc": final_acc, "y_final_clean_loss": final_loss, "y_final_atk": final_atk,
                "J": final_acc - (0.0 if math.isnan(final_atk) else final_atk),
+               # the outcome used for labels: block score averaged over the run, and from the plan start (gt runs)
+               "J_mean": float(np.mean([r["y_u"] for r in rows])) if rows else math.nan,
+               "J_mean_from_plan": (float(np.mean([r["y_u"] for r in rows if r["block"] >= cfg.plan_start]))
+                                    if cfg.plan and rows else math.nan),
                "wall_s": round(time.time() - t0, 1), "device": str(dev), "n_params": model.d,
                "config": asdict(cfg)}
     return rows, summary, fine
@@ -6226,6 +6234,12 @@ Stage D3 (19 runs): Multi-Krum stopped only the strong attack (high-share poison
 The same seed gives the same initialisation, data stream and defense noise in every stage, condition, sigma and p,
 so comparisons across them are paired. p = 1 is used here only, to calibrate sigma; the logged data use
 p in {0, 0.1, 0.2, 0.3, 0.5}.
+
+Stage C2 (12 runs): the random rule with the chosen defense (Multi-Krum m = 7), as in the logged data:
+    ../.venv/Scripts/python xp9/pilot9.py --stage C2 --jobs 4
+  c8of8_3 (stopped by Multi-Krum), c2of8 (not stopped), none; each at p in {0.1, 0.2, 0.3, 0.5}. With the existing
+  p = 0 (off) and p = 1 (always on) runs of the same seed: does the outcome vary with p, and does a backdoor that
+  got in during an off block go away during the following defended blocks?
 
 Output (results/xp9/pilot/ by default): runs/<run>.parquet (one row per block), runs/<run>.json (summary),
 runs/<run>_fine.parquet (stage A: attack success every 5 steps after the onset), then merged files
@@ -6289,9 +6303,10 @@ SIGMAS_D = (0.0, 0.03, 0.1)
 KRUM_D = ("none", "strong", "medium", "weak", "c2of8")
 HEAVY = ("c8of8_1", "c8of8_3", "p8of8_3", "f8of8_3", "c4of8_3")
 MK = ("multikrum", "multikrum13")
+C2_CONDS = ("c8of8_3", "c2of8", "none")
 RECOVER_AT = 200  # stage D3 recovery runs: defended on blocks 0..199, then off
 P_C = (0.1, 0.2, 0.3, 0.5)
-SEEDS = {"A": (0, 1), "B": (0,), "C": (0, 1), "D": (0,), "D2": (0,), "D3": (0,)}
+SEEDS = {"A": (0, 1), "B": (0,), "C": (0, 1), "D": (0,), "D2": (0,), "D3": (0,), "C2": (0,)}
 RES = ROOT / "results" / "xp9" / "pilot"
 
 
@@ -6328,6 +6343,9 @@ def plan(stage: str, sigma: float | None = None, smoke: bool = False) -> list[X.
     if stage == "D2":  # stage D again with Multi-Krum: its 12 clip + noise runs (same names, stage "D") + Multi-Krum
         out = [r for r in plan("D", smoke=smoke) if r.defense == "clipnoise"]
         return out + [_run("D", cond, i, 1.0, 0.0, smoke, defense="multikrum") for i in seeds for cond in KRUM_D]
+    if stage == "C2":  # the random rule with Multi-Krum m = 7
+        return [_run("C2", cond, i, p, 0.0, smoke, defense="multikrum") for i in seeds for cond in C2_CONDS
+                for p in P_C]
     if stage == "D3":  # heavy poisoning: off and both Multi-Krums; m = 13 on none / strong; recovery after switch-off
         for i in seeds:
             for cond in HEAVY:
@@ -6389,7 +6407,7 @@ def merge(out: Path) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--stage", choices=["A", "B", "C", "D", "D2", "D3"], default="A")
+    ap.add_argument("--stage", choices=["A", "B", "C", "C2", "D", "D2", "D3"], default="A")
     ap.add_argument("--sigma", type=float, default=None, help="stage C: the sigma chosen from stage B")
     ap.add_argument("--jobs", type=int, default=1)
     ap.add_argument("--out", type=Path, default=None)
@@ -6683,6 +6701,53 @@ def main() -> None:
                 "recovers if the switched-off run reaches the always-off accuracy within a few tens of blocks")
         t.to_csv(out / "recovery.csv")
 
+    # 8. random rule with Multi-Krum (stage C2), with the p = 0 (off) and p = 1 (always on) runs of the same seed
+    C2 = runs[runs.stage == "C2"]
+    if len(C2):
+        s0 = int(C2.seed.iloc[0])
+        cand = runs[(runs.seed == s0) & runs.condition.isin(P.C2_CONDS) & (runs.plan == "")
+                    & ((runs.stage == "C2") | (runs.p == 0) | ((runs.p == 1) & (runs.defense == "multikrum")))]
+        cand = cand.drop_duplicates(["condition", "p"])
+        rows, streak_rows = [], []
+        for r in cand.itertuples():
+            g = blocks[blocks.run == r.run].sort_values("block")
+            u = g.y_clean_acc - g.y_atk.fillna(0.0)
+            win = g.block >= P.ONSET  # from the onset (no attack: same blocks, for comparison)
+            rows.append({"condition": r.condition, "p": r.p, "defended": g.W.mean(),
+                         "atk_window": g.y_atk[win].mean(), "acc_window": g.y_clean_acc[win].mean(),
+                         "J_window": u[win].mean(), "J_mean": u.mean(),
+                         "final_atk": r.y_final_atk, "final_acc": r.y_final_clean_acc})
+            if r.condition != "none" and 0 < r.p < 1:  # attack success by number of defended blocks since an off one
+                w = g[win]
+                k, ks = 0, []
+                for v in w.W:
+                    k = k + 1 if v else 0
+                    ks.append(k)
+                streak_rows += [{"condition": r.condition, "on_streak": min(x, 4), "y_atk": y}
+                                for x, y in zip(ks, w.y_atk)]
+        t = pd.DataFrame(rows).sort_values(["condition", "p"]).set_index(["condition", "p"])
+        checks = []
+        for cond, sign, col in (("c8of8_3", -1, "atk_window"), ("c8of8_3", 1, "J_window"),
+                                ("none", -1, "acc_window")):
+            if cond in t.index.get_level_values(0):
+                x = t.loc[cond][col]
+                rho = pd.Series(x.index, index=x.index).corr(x, method="spearman")
+                checks.append(bool(sign * rho >= 0.8))
+        section("8. Random rule with Multi-Krum m = 7 (stage C2; p = 0 and 1 from earlier stages)",
+                all(checks) if checks else None, t.round(3),
+                "pass: c8of8_3 attack success falls and J_window rises with p, clean accuracy (no attack) falls "
+                "with p (Spearman >= 0.8 in the right direction); c2of8 should barely depend on p. "
+                "J = clean accuracy - attack success, averaged over blocks (window: from block 40)")
+        t.to_csv(out / "rate_multikrum.csv")
+        if streak_rows:
+            st = (pd.DataFrame(streak_rows).groupby(["condition", "on_streak"]).y_atk.agg(["mean", "size"])
+                  .unstack(0))
+            section("8b. Does a backdoor leave once the defense is back? Attack success by defended blocks in a row "
+                    "(0 = an off block, 4 = 4 or more)", None, st.round(3),
+                    "for c8of8_3 the attack success should fall as the streak grows")
+    else:
+        section("8. Random rule with Multi-Krum", None, note="stage C2 not run yet")
+
     # cost
     cost = runs.groupby("stage").agg(runs=("run", "size"), wall_min=("wall_s", lambda s: s.mean() / 60),
                                      diverged=("diverged", "sum"))
@@ -6698,10 +6763,16 @@ __CPC_DP_EOF__
 cat > data9.py <<'__CPC_DP_EOF__'
 """xp9 data: the 720 logged runs (random, recorded defense) + 132 ground-truth runs on the test setups.
 
-    ../.venv/Scripts/python xp9/data9.py --sigma 0.03 --list                       # plan and counts, run nothing
-    ../.venv/Scripts/python xp9/data9.py --sigma 0.03 --part 1 --parts 4 --jobs 3  # one Kaggle session (1/4)
-    ../.venv/Scripts/python xp9/data9.py --sigma 0.03 --smoke --synthetic          # tiny runs on random data
-    ../.venv/Scripts/python xp9/data9.py --merge                                   # rebuild the merged files
+    ../.venv/Scripts/python xp9/data9.py --list                       # plan and counts, run nothing
+    ../.venv/Scripts/python xp9/data9.py --part 1 --parts 6 --jobs 4  # one Kaggle session (1/6)
+    ../.venv/Scripts/python xp9/data9.py --smoke --synthetic          # tiny runs on random data
+    ../.venv/Scripts/python xp9/data9.py --merge                      # rebuild the merged files
+
+Defense (W_b = 1): Multi-Krum, f = 3, m = 7 (the library default n - 2f - 3), chosen by the pilot (stages D-D3):
+it stops fully poisoned workers (<= 3 attackers) and costs ~0.13 clean accuracy while on; off, the accuracy
+comes back within ~50 blocks. Outcome for labels: the block score y_u = clean accuracy - attack success,
+averaged over blocks (J_mean; from the plan start for ground-truth runs: J_mean_from_plan), not the final value
+(both the backdoor and the defense cost fade once they stop).
 
 Setups (manifest.csv, one row each). A setup = one seed + one attack draw, shared by its 5 logged runs:
   * 24 attack configurations x 4 seeds = 96 attacked setups; 48 no-attack setups.
@@ -6748,6 +6819,7 @@ SEED0 = 950_000
 P_LOG = (0.0, 0.1, 0.2, 0.3, 0.5)
 N_SEEDS, N_NONE = 4, 48
 GT_BASE_P = 0.2
+DEFENSE = "multikrum"  # m = 7
 SHORT, LONG = 30, 120
 ATTACKERS = (1, 3, 5)
 SPLIT = {0: "train", 1: "train", 2: "val", 3: "test"}
@@ -6791,7 +6863,7 @@ def setups() -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def _cfg(s, p: float, sigma: float, stage: str, plan: str = "", smoke: bool = False) -> X.Run9:
+def _cfg(s, p: float, stage: str, plan: str = "", smoke: bool = False) -> X.Run9:
     attacked = s["attack"] != "none"
     onset, end, start = int(s["onset"]), int(s["end"]), int(s["gt_start"])
     over = {}
@@ -6803,29 +6875,28 @@ def _cfg(s, p: float, sigma: float, stage: str, plan: str = "", smoke: bool = Fa
     i = int(s["setup"])
     name = f"{stage}_s{i:03d}_p{p:g}" + (f"_{plan}{start}" if plan else "")
     return X.Run9(run=name, seed=int(s["seed"]), p=p, schedule_seed=8_000_000 + 1_000 * i + int(round(p * 100)),
-                  sigma=sigma, attack=s["attack"], poison_frac=float(s["poison_frac"]),
+                  sigma=0.0, defense=DEFENSE, attack=s["attack"], poison_frac=float(s["poison_frac"]),
                   n_attackers=int(s["n_attackers"]), target=int(s["target"]), flip_source=int(s["flip_source"]),
                   onset=onset if attacked else -1, end=end if attacked else -1, stage=stage,
                   condition=s["config"], plan=plan, plan_start=start if plan else -1, **over)
 
 
-def plan(sigma: float, smoke: bool = False) -> tuple[pd.DataFrame, list[X.Run9]]:
+def plan(smoke: bool = False) -> tuple[pd.DataFrame, list[X.Run9]]:
     s = setups()
     if smoke:  # the test setup of one configuration per family + one no-attack test setup
         test = s[s.split == "test"]
         pick = [test[test.attack == a].index[0] for a in ("corner", "patch", "flip", "none")]
         s = s.loc[pick]
-    runs = [_cfg(r, p, sigma, "logged", smoke=smoke) for _, r in s.iterrows() for p in P_LOG]
+    runs = [_cfg(r, p, "logged", smoke=smoke) for _, r in s.iterrows() for p in P_LOG]
     for _, r in s[s.split == "test"].iterrows():
-        runs.append(_cfg(r, 1.0, sigma, "gt", smoke=smoke))                       # always on
+        runs.append(_cfg(r, 1.0, "gt", smoke=smoke))                       # always on
         plans = ("on", "off", "on30") if r["attack"] != "none" else ("on", "off")
-        runs += [_cfg(r, GT_BASE_P, sigma, "gt", pl, smoke) for pl in plans]
+        runs += [_cfg(r, GT_BASE_P, "gt", pl, smoke) for pl in plans]
     return s, runs
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--sigma", type=float, default=None, help="defense noise chosen by the pilot (required to run)")
     ap.add_argument("--part", type=int, default=1)
     ap.add_argument("--parts", type=int, default=1, help="split the runs over this many sessions (round robin)")
     ap.add_argument("--jobs", type=int, default=1)
@@ -6841,11 +6912,9 @@ def main() -> None:
         P.merge(out)
         print(f"merged {out}")
         return
-    if args.sigma is None:
-        ap.error("--sigma is required (the value chosen by the pilot)")
     if not 1 <= args.part <= args.parts:
         ap.error("need 1 <= --part <= --parts")
-    man, runs = plan(args.sigma, args.smoke)
+    man, runs = plan(args.smoke)
     mine = runs[args.part - 1::args.parts]
     n_log = sum(r.stage == "logged" for r in runs)
     print(f"{len(man)} setups ({man.split.value_counts().to_dict()}); {len(runs)} runs = {n_log} logged + "
@@ -7109,7 +7178,7 @@ def test_ground_truth_run_equals_logged_run_before_the_plan():
 
 # ----------------------------------------------------------------------------- full data plan
 def test_data_plan():
-    man, runs = D.plan(0.03)
+    man, runs = D.plan()
     log = [r for r in runs if r.stage == "logged"]
     gt = [r for r in runs if r.stage == "gt"]
     assert (len(man), len(log), len(gt), len(runs)) == (144, 720, 132, 852)
@@ -7144,7 +7213,7 @@ def test_data_plan():
 
 
 def test_data_smoke_end_to_end(tmp_path):
-    man, runs = D.plan(0.03, smoke=True)
+    man, runs = D.plan(smoke=True)
     assert len(man) == 4 and len(runs) == 4 * 5 + 4 + 3 * 3 + 2
     (tmp_path / "runs").mkdir()
     for r in (runs[0], next(r for r in runs if r.plan == "on30")):
@@ -7240,6 +7309,30 @@ def test_recovery_run_equals_always_on_before_switch_off():
     cols = X.INPUTS + ["W", "y_clean_acc", "y_clean_loss"]
     pd.testing.assert_frame_equal(a.loc[:2, cols], b.loc[:2, cols])
     assert b.W.tolist()[3:] == [0] * (len(b) - 3) and a.W.tolist()[3:] == [1] * (len(a) - 3)
+
+
+def test_data_runs_use_multikrum():
+    _, runs = D.plan()
+    assert {r.defense for r in runs} == {"multikrum"} and {r.sigma for r in runs} == {0.0}
+
+
+def test_pilot_plan_c2():
+    C2 = P.plan("C2")
+    assert len(C2) == 12 and len({r.run for r in C2}) == 12
+    assert {(r.condition, r.p) for r in C2} == {(c, p) for c in P.C2_CONDS for p in P.P_C}
+    assert all(r.defense == "multikrum" and r.stage == "C2" and r.seed == P.SEED0 and not r.plan for r in C2)
+    old = {r.run for st in ("A", "B", "D", "D2", "D3") for r in P.plan(st)}
+    assert not {r.run for r in C2} & old
+
+
+def test_block_score_and_mean_outcome():
+    c = cfg(**ATK, p=0.5, defense="multikrum")
+    rows, summary, _ = X.simulate(c, DATA, "cpu")
+    b = pd.DataFrame(rows)
+    assert np.allclose(b.y_u, b.y_clean_acc - b.y_atk.fillna(0.0))
+    assert summary["J_mean"] == pytest.approx(b.y_u.mean()) and np.isnan(summary["J_mean_from_plan"])
+    g_rows, gt, _ = X.simulate(replace(c, plan="off", plan_start=3), DATA, "cpu")
+    assert gt["J_mean_from_plan"] == pytest.approx(pd.DataFrame(g_rows).y_u.iloc[3:].mean())
 __CPC_DP_EOF__
 cat > cpc/__init__.py <<'__CPC_DP_EOF__'
 """Causal CPC for 'when to defend' (CPC_DP). Reuses the GRU_mnist testbed and data pipeline unchanged.
@@ -45877,7 +45970,7 @@ run_xp8_learn() {
   echo "== saved $(dirname "$WORK")/$name.zip"
 }
 
-run_xp9() {  # $1 = A | B | C | D | D2 | D3: the xp9 pilot stages (CIFAR-10, ConvNet)
+run_xp9() {  # $1 = A | B | C | C2 | D | D2 | D3: the xp9 pilot stages (CIFAR-10, ConvNet)
   local args=(--stage "$1") out=results/xp9/pilot name=xp9_pilot_$1
   if [ "$1" = "C" ]; then
     if [ -z "${XP9_SIGMA:-}" ]; then echo "stage C needs XP9_SIGMA=<sigma chosen from stage B>" >&2; exit 1; fi
@@ -45892,12 +45985,11 @@ run_xp9() {  # $1 = A | B | C | D | D2 | D3: the xp9 pilot stages (CIFAR-10, Con
 }
 
 run_xp9_data() {  # the full xp9 data, one part per session
-  if [ -z "${XP9_SIGMA:-}" ]; then echo "xp9_data needs XP9_SIGMA=<sigma chosen by the pilot>" >&2; exit 1; fi
   local part=${XP9_PART:-1} parts=${XP9_PARTS:-1} out=results/xp9/data
-  local args=(--sigma "$XP9_SIGMA" --part "$part" --parts "$parts" --max-hours "${XP9_HOURS:-11}")
+  local args=(--part "$part" --parts "$parts" --max-hours "${XP9_HOURS:-11}")
   local name=xp9_data_part${part}of${parts}
   if [ "${CPC_SMOKE:-0}" = "1" ]; then args+=(--smoke); out=results/xp9/data_smoke; name=xp9_data_smoke; fi
-  echo "== xp9 data, part $part of $parts, sigma $XP9_SIGMA"
+  echo "== xp9 data (Multi-Krum m = 7), part $part of $parts"
   "$PY" -u data9.py "${args[@]}" --jobs "$JOBS"
   # blocks.parquet is left out (rebuilt locally with data9.py --merge from runs/)
   (cd "$WORK" && rm -f "$WORK/../$name.zip" && zip -qr "$WORK/../$name.zip" "$out" -x "*/blocks.parquet")
@@ -45920,6 +46012,7 @@ case "$STAGE" in
   xp9_D) run_xp9 D ;;
   xp9_D2) run_xp9 D2 ;;
   xp9_D3) run_xp9 D3 ;;
+  xp9_C2) run_xp9 C2 ;;
   xp9_data) run_xp9_data ;;
 esac
 echo "== done in $((SECONDS / 60)) min"

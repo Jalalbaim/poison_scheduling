@@ -211,7 +211,7 @@ def test_ground_truth_run_equals_logged_run_before_the_plan():
 
 # ----------------------------------------------------------------------------- full data plan
 def test_data_plan():
-    man, runs = D.plan(0.03)
+    man, runs = D.plan()
     log = [r for r in runs if r.stage == "logged"]
     gt = [r for r in runs if r.stage == "gt"]
     assert (len(man), len(log), len(gt), len(runs)) == (144, 720, 132, 852)
@@ -246,7 +246,7 @@ def test_data_plan():
 
 
 def test_data_smoke_end_to_end(tmp_path):
-    man, runs = D.plan(0.03, smoke=True)
+    man, runs = D.plan(smoke=True)
     assert len(man) == 4 and len(runs) == 4 * 5 + 4 + 3 * 3 + 2
     (tmp_path / "runs").mkdir()
     for r in (runs[0], next(r for r in runs if r.plan == "on30")):
@@ -342,3 +342,27 @@ def test_recovery_run_equals_always_on_before_switch_off():
     cols = X.INPUTS + ["W", "y_clean_acc", "y_clean_loss"]
     pd.testing.assert_frame_equal(a.loc[:2, cols], b.loc[:2, cols])
     assert b.W.tolist()[3:] == [0] * (len(b) - 3) and a.W.tolist()[3:] == [1] * (len(a) - 3)
+
+
+def test_data_runs_use_multikrum():
+    _, runs = D.plan()
+    assert {r.defense for r in runs} == {"multikrum"} and {r.sigma for r in runs} == {0.0}
+
+
+def test_pilot_plan_c2():
+    C2 = P.plan("C2")
+    assert len(C2) == 12 and len({r.run for r in C2}) == 12
+    assert {(r.condition, r.p) for r in C2} == {(c, p) for c in P.C2_CONDS for p in P.P_C}
+    assert all(r.defense == "multikrum" and r.stage == "C2" and r.seed == P.SEED0 and not r.plan for r in C2)
+    old = {r.run for st in ("A", "B", "D", "D2", "D3") for r in P.plan(st)}
+    assert not {r.run for r in C2} & old
+
+
+def test_block_score_and_mean_outcome():
+    c = cfg(**ATK, p=0.5, defense="multikrum")
+    rows, summary, _ = X.simulate(c, DATA, "cpu")
+    b = pd.DataFrame(rows)
+    assert np.allclose(b.y_u, b.y_clean_acc - b.y_atk.fillna(0.0))
+    assert summary["J_mean"] == pytest.approx(b.y_u.mean()) and np.isnan(summary["J_mean_from_plan"])
+    g_rows, gt, _ = X.simulate(replace(c, plan="off", plan_start=3), DATA, "cpu")
+    assert gt["J_mean_from_plan"] == pytest.approx(pd.DataFrame(g_rows).y_u.iloc[3:].mean())

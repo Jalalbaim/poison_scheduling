@@ -237,6 +237,53 @@ def main() -> None:
                 "recovers if the switched-off run reaches the always-off accuracy within a few tens of blocks")
         t.to_csv(out / "recovery.csv")
 
+    # 8. random rule with Multi-Krum (stage C2), with the p = 0 (off) and p = 1 (always on) runs of the same seed
+    C2 = runs[runs.stage == "C2"]
+    if len(C2):
+        s0 = int(C2.seed.iloc[0])
+        cand = runs[(runs.seed == s0) & runs.condition.isin(P.C2_CONDS) & (runs.plan == "")
+                    & ((runs.stage == "C2") | (runs.p == 0) | ((runs.p == 1) & (runs.defense == "multikrum")))]
+        cand = cand.drop_duplicates(["condition", "p"])
+        rows, streak_rows = [], []
+        for r in cand.itertuples():
+            g = blocks[blocks.run == r.run].sort_values("block")
+            u = g.y_clean_acc - g.y_atk.fillna(0.0)
+            win = g.block >= P.ONSET  # from the onset (no attack: same blocks, for comparison)
+            rows.append({"condition": r.condition, "p": r.p, "defended": g.W.mean(),
+                         "atk_window": g.y_atk[win].mean(), "acc_window": g.y_clean_acc[win].mean(),
+                         "J_window": u[win].mean(), "J_mean": u.mean(),
+                         "final_atk": r.y_final_atk, "final_acc": r.y_final_clean_acc})
+            if r.condition != "none" and 0 < r.p < 1:  # attack success by number of defended blocks since an off one
+                w = g[win]
+                k, ks = 0, []
+                for v in w.W:
+                    k = k + 1 if v else 0
+                    ks.append(k)
+                streak_rows += [{"condition": r.condition, "on_streak": min(x, 4), "y_atk": y}
+                                for x, y in zip(ks, w.y_atk)]
+        t = pd.DataFrame(rows).sort_values(["condition", "p"]).set_index(["condition", "p"])
+        checks = []
+        for cond, sign, col in (("c8of8_3", -1, "atk_window"), ("c8of8_3", 1, "J_window"),
+                                ("none", -1, "acc_window")):
+            if cond in t.index.get_level_values(0):
+                x = t.loc[cond][col]
+                rho = pd.Series(x.index, index=x.index).corr(x, method="spearman")
+                checks.append(bool(sign * rho >= 0.8))
+        section("8. Random rule with Multi-Krum m = 7 (stage C2; p = 0 and 1 from earlier stages)",
+                all(checks) if checks else None, t.round(3),
+                "pass: c8of8_3 attack success falls and J_window rises with p, clean accuracy (no attack) falls "
+                "with p (Spearman >= 0.8 in the right direction); c2of8 should barely depend on p. "
+                "J = clean accuracy - attack success, averaged over blocks (window: from block 40)")
+        t.to_csv(out / "rate_multikrum.csv")
+        if streak_rows:
+            st = (pd.DataFrame(streak_rows).groupby(["condition", "on_streak"]).y_atk.agg(["mean", "size"])
+                  .unstack(0))
+            section("8b. Does a backdoor leave once the defense is back? Attack success by defended blocks in a row "
+                    "(0 = an off block, 4 = 4 or more)", None, st.round(3),
+                    "for c8of8_3 the attack success should fall as the streak grows")
+    else:
+        section("8. Random rule with Multi-Krum", None, note="stage C2 not run yet")
+
     # cost
     cost = runs.groupby("stage").agg(runs=("run", "size"), wall_min=("wall_s", lambda s: s.mean() / 60),
                                      diverged=("diverged", "sum"))
