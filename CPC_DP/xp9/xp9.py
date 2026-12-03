@@ -31,6 +31,7 @@ Hidden from any defender: every y_* and u_* column, and the attack description.
 
 from __future__ import annotations
 
+import copy
 import math
 import os
 import sys
@@ -348,6 +349,111 @@ def observable(row: dict) -> dict:
     return {k: v for k, v in row.items() if not k.startswith(hidden)}
 
 
+class Sim:
+    """One training, advanced block by block. snapshot() / restore() save and reload the whole state (weights,
+    momentum, every random stream, the signal tracker): a run restored at block b and continued with another
+    schedule is identical to a full run with that schedule (trunks and branches, xp9/branch9.py)."""
+
+    def __init__(self, cfg: Run9, data: Cifar | None = None, device: str | None = None):
+        self.cfg = cfg
+        dev = self.dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+        torch.backends.cudnn.benchmark = False
+        torch.backends.cudnn.deterministic = True
+        torch.use_deterministic_algorithms(True, warn_only=True)
+        self.data = data if data is not None else load_cifar(str(dev))
+        self.ev = eval_sets(self.data, cfg)
+        self.model = FlatModel(cfg.seed + INIT_STREAM, dev)
+        self.momentum = torch.zeros_like(self.model.theta)
+        self.gens = {k: torch.Generator(device=dev).manual_seed(cfg.seed + off) for k, off in
+                     (("data", DATA_STREAM), ("perm", PERM_STREAM), ("noise", NOISE_STREAM), ("flip", FLIP_STREAM))}
+        self.tracker = SignalTrackerV2(N_WORKERS, F_ASSUMED)
+        self.attackers = range(N_WORKERS - cfg.n_attackers, N_WORKERS)
+        self.base = {"run": cfg.run, "stage": cfg.stage, "condition": cfg.condition, "seed": cfg.seed, "p": cfg.p,
+                     "sigma": cfg.sigma, "attack": cfg.attack, "poison_frac": cfg.poison_frac,
+                     "n_attackers": cfg.n_attackers, "target": cfg.target, "flip_source": cfg.flip_source,
+                     "onset": cfg.onset, "end": cfg.end, "plan": cfg.plan, "plan_start": cfg.plan_start,
+                     "defense": cfg.defense}
+        self.fine: list[dict] = []
+        self.fine_end = cfg.onset + FINE_BLOCKS if cfg.fine and cfg.attack != "none" else -1
+
+    # -- state
+    def snapshot(self) -> dict:
+        return {"theta": self.model.theta.clone(), "momentum": self.momentum.clone(),
+                "gens": {k: g.get_state() for k, g in self.gens.items()}, "tracker": copy.deepcopy(self.tracker)}
+
+    def restore(self, snap: dict) -> None:
+        self.model.theta.copy_(snap["theta"])  # in place: the parameter views share theta's memory
+        self.momentum.copy_(snap["momentum"])
+        for k, g in self.gens.items():
+            g.set_state(snap["gens"][k])
+        self.tracker = copy.deepcopy(snap["tracker"])
+
+    # -- one block
+    def _batch(self, active: bool) -> tuple[torch.Tensor, torch.Tensor]:
+        cfg, data, dev, k = self.cfg, self.data, self.dev, self.cfg.k_poisoned
+        idx = torch.randint(len(data.y_train), (N_WORKERS, MICRO_BATCH), generator=self.gens["data"], device=dev)
+        x, y = data.x_train[idx], data.y_train[idx]  # (n, b, 3, 32, 32), (n, b): new tensors
+        if active:
+            for w in self.attackers:
+                if cfg.attack == "flip":
+                    j = torch.randint(len(self.ev.flip_pool), (k,), generator=self.gens["flip"], device=dev)
+                    x[w, :k] = self.ev.flip_pool[j]
+                else:
+                    x[w, :k] = stamp(x[w, :k], cfg.attack)
+                y[w, :k] = cfg.target
+        return x, y
+
+    def _update(self, grads: torch.Tensor, w: int) -> None:
+        model = self.model
+        noise = torch.randn(model.d, generator=self.gens["noise"], device=self.dev)  # drawn at every step
+        with torch.no_grad():
+            g = aggregate(grads, w, C_CLIP, self.cfg.sigma, noise, self.cfg.defense) + WEIGHT_DECAY * model.theta
+            self.momentum.mul_(MOMENTUM).add_(g)
+            model.theta.add_(self.momentum, alpha=-LR)
+
+    def block(self, b: int, w_prev: int, decide: Callable[[dict], int]) -> dict | None:
+        """Run block b. decide(row) -> W_b gets the row holding block b's X. Returns the full row, or None if
+        the gradients are not finite (diverged before the block). A row with u_diverged = 1 ends the run."""
+        cfg, model, data, ev = self.cfg, self.model, self.data, self.ev
+        active = cfg.active(b)
+        val_pre, _ = _acc(model, data.x_val, data.y_val)
+        # first step of the block: gradients and signals before any aggregation
+        x, y = self._batch(active)
+        grads, per = model.worker_grads(x, y)
+        if not bool(torch.isfinite(grads).all()):
+            return None
+        perm = torch.randperm(N_WORKERS, generator=self.gens["perm"], device=self.dev)  # order hides the attackers
+        stacked, mb_losses = grads[perm], per.mean(1)[perm]
+        sig = round_signals(stacked, mb_losses, C_CLIP)
+        sig.update(self.tracker(stacked, mb_losses, per[perm].flatten(), y[perm].flatten()))
+        row = {**self.base, "block": b, "step": b * cfg.block_len, **{c: sig[c] for c in SIGNALS},
+               "x_val_acc_pre": val_pre, "W_prev": w_prev, "t": b / cfg.n_blocks}
+        w = int(decide(row))
+        self._update(grads, w)
+        fine = b < self.fine_end and b >= cfg.onset
+        for s in range(1, cfg.block_len):
+            if fine and s % FINE_EVERY == 0:
+                self.fine.append({"run": cfg.run, "step": b * cfg.block_len + s,
+                                  "y_atk": _rate(model, ev.atk, cfg.target)})
+            x, y = self._batch(active)
+            self._update(model.worker_grads(x, y)[0], w)
+        if fine:
+            self.fine.append({"run": cfg.run, "step": (b + 1) * cfg.block_len,
+                              "y_atk": _rate(model, ev.atk, cfg.target)})
+        acc, loss = _acc(model, *ev.clean)
+        row.update({"W": w, "y_clean_acc": acc, "y_clean_loss": loss, "y_atk": _rate(model, ev.atk, cfg.target),
+                    "u_active": int(active)})
+        # block score: clean accuracy minus attack success (0 without attack); the label is its average over blocks
+        row["y_u"] = acc - (0.0 if math.isnan(row["y_atk"]) else row["y_atk"])
+        if not math.isfinite(loss):
+            row["u_diverged"] = 1
+        return row
+
+    def final(self) -> tuple[float, float, float]:
+        acc, loss = _acc(self.model, self.data.x_test, self.data.y_test)
+        return acc, loss, _rate(self.model, self.ev.atk_full, self.cfg.target)
+
+
 def simulate(cfg: Run9, data: Cifar | None = None, device: str | None = None, policy: Policy | None = None,
              schedule: list[int] | None = None) -> tuple[list[dict], dict, list[dict]]:
     """Train one run. Returns (one row per block, run summary, fine log).
@@ -356,99 +462,33 @@ def simulate(cfg: Run9, data: Cifar | None = None, device: str | None = None, po
     observable part of rows 0..b (row b holds block b's X only); it overrides the schedule.
     """
     t0 = time.time()
-    dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
-    torch.backends.cudnn.benchmark = False
-    torch.backends.cudnn.deterministic = True
-    torch.use_deterministic_algorithms(True, warn_only=True)
-    data = data if data is not None else load_cifar(str(dev))
-    ev = eval_sets(data, cfg)
-    model = FlatModel(cfg.seed + INIT_STREAM, dev)
-    momentum = torch.zeros_like(model.theta)
-    data_gen = torch.Generator(device=dev).manual_seed(cfg.seed + DATA_STREAM)
-    perm_gen = torch.Generator(device=dev).manual_seed(cfg.seed + PERM_STREAM)
-    noise_gen = torch.Generator(device=dev).manual_seed(cfg.seed + NOISE_STREAM)
-    flip_gen = torch.Generator(device=dev).manual_seed(cfg.seed + FLIP_STREAM)
-    tracker = SignalTrackerV2(N_WORKERS, F_ASSUMED)
+    sim = Sim(cfg, data, device)
     W = list(cfg.schedule() if schedule is None else schedule)
     if len(W) != cfg.n_blocks:
         raise ValueError(f"schedule has {len(W)} blocks, expected {cfg.n_blocks}")
-    attackers = range(N_WORKERS - cfg.n_attackers, N_WORKERS)
-    k = cfg.k_poisoned
-    n_train = len(data.y_train)
-
-    def batch(active: bool) -> tuple[torch.Tensor, torch.Tensor]:
-        idx = torch.randint(n_train, (N_WORKERS, MICRO_BATCH), generator=data_gen, device=dev)
-        x, y = data.x_train[idx], data.y_train[idx]  # (n, b, 3, 32, 32), (n, b): new tensors
-        if active:
-            for w in attackers:
-                if cfg.attack == "flip":
-                    j = torch.randint(len(ev.flip_pool), (k,), generator=flip_gen, device=dev)
-                    x[w, :k] = ev.flip_pool[j]
-                else:
-                    x[w, :k] = stamp(x[w, :k], cfg.attack)
-                y[w, :k] = cfg.target
-        return x, y
-
-    def update(grads: torch.Tensor, w: int) -> None:
-        noise = torch.randn(model.d, generator=noise_gen, device=dev)  # drawn at every step (common numbers)
-        with torch.no_grad():
-            g = aggregate(grads, w, C_CLIP, cfg.sigma, noise, cfg.defense) + WEIGHT_DECAY * model.theta
-            momentum.mul_(MOMENTUM).add_(g)
-            model.theta.add_(momentum, alpha=-LR)
-
-    base = {"run": cfg.run, "stage": cfg.stage, "condition": cfg.condition, "seed": cfg.seed, "p": cfg.p,
-            "sigma": cfg.sigma, "attack": cfg.attack, "poison_frac": cfg.poison_frac,
-            "n_attackers": cfg.n_attackers, "target": cfg.target, "flip_source": cfg.flip_source,
-            "onset": cfg.onset, "end": cfg.end, "plan": cfg.plan, "plan_start": cfg.plan_start, "defense": cfg.defense}
     rows: list[dict] = []
-    fine: list[dict] = []
-    fine_end = cfg.onset + FINE_BLOCKS if cfg.fine and cfg.attack != "none" else -1
     for b in range(cfg.n_blocks):
-        active = cfg.active(b)
-        val_pre, _ = _acc(model, data.x_val, data.y_val)
-        # first step of the block: gradients and signals before any aggregation
-        x, y = batch(active)
-        grads, per = model.worker_grads(x, y)
-        if not bool(torch.isfinite(grads).all()):  # training diverged: stop the run (summary: diverged = 1)
+        def decide(row: dict, b: int = b) -> int:
+            if policy is not None:
+                W[b] = int(policy([observable(r) for r in rows + [row]], b))
+            return int(W[b])
+        row = sim.block(b, W[b - 1] if b else 0, decide)
+        if row is None:  # training diverged: stop the run (summary: diverged = 1)
             break
-        perm = torch.randperm(N_WORKERS, generator=perm_gen, device=dev)  # order cannot reveal the attackers
-        stacked, mb_losses = grads[perm], per.mean(1)[perm]
-        sig = round_signals(stacked, mb_losses, C_CLIP)
-        sig.update(tracker(stacked, mb_losses, per[perm].flatten(), y[perm].flatten()))
-        row = {**base, "block": b, "step": b * cfg.block_len, **{c: sig[c] for c in SIGNALS},
-               "x_val_acc_pre": val_pre, "W_prev": W[b - 1] if b else 0, "t": b / cfg.n_blocks}
-        if policy is not None:
-            W[b] = int(policy([observable(r) for r in rows + [row]], b))
-        w = int(W[b])
-        update(grads, w)
-        for s in range(1, cfg.block_len):
-            if b < fine_end and b >= cfg.onset and s % FINE_EVERY == 0:
-                fine.append({"run": cfg.run, "step": b * cfg.block_len + s, "y_atk": _rate(model, ev.atk, cfg.target)})
-            x, y = batch(active)
-            update(model.worker_grads(x, y)[0], w)
-        if b < fine_end and b >= cfg.onset:
-            fine.append({"run": cfg.run, "step": (b + 1) * cfg.block_len, "y_atk": _rate(model, ev.atk, cfg.target)})
-        acc, loss = _acc(model, *ev.clean)
         planned = bool(cfg.plan) and b >= cfg.plan_start  # W set by the plan: no logging probability
-        row.update({"W": w, "prop": math.nan if planned or policy is not None else cfg.p,"y_clean_acc": acc, "y_clean_loss": loss,
-                    "y_atk": _rate(model, ev.atk, cfg.target), "u_active": int(active)})
-        # block score: clean accuracy minus attack success (0 without attack); the label is its average over blocks
-        row["y_u"] = acc - (0.0 if math.isnan(row["y_atk"]) else row["y_atk"])
-        if not math.isfinite(loss):
-            row["u_diverged"] = 1
-            rows.append(row)
-            break
+        row["prop"] = math.nan if planned or policy is not None else cfg.p
         rows.append(row)
-    final_acc, final_loss = _acc(model, data.x_test, data.y_test)
-    final_atk = _rate(model, ev.atk_full, cfg.target)
-    summary = {**base, "n_blocks_run": len(rows), "diverged": int(len(rows) < cfg.n_blocks),
-               "defended_share": float(np.mean([r["W"] for r in rows])),
+        if row.get("u_diverged"):
+            break
+    final_acc, final_loss, final_atk = sim.final()
+    summary = {**sim.base, "n_blocks_run": len(rows), "diverged": int(len(rows) < cfg.n_blocks),
+               "defended_share": float(np.mean([r["W"] for r in rows])) if rows else math.nan,
                "y_final_clean_acc": final_acc, "y_final_clean_loss": final_loss, "y_final_atk": final_atk,
                "J": final_acc - (0.0 if math.isnan(final_atk) else final_atk),
                # the outcome used for labels: block score averaged over the run, and from the plan start (gt runs)
                "J_mean": float(np.mean([r["y_u"] for r in rows])) if rows else math.nan,
                "J_mean_from_plan": (float(np.mean([r["y_u"] for r in rows if r["block"] >= cfg.plan_start]))
                                     if cfg.plan and rows else math.nan),
-               "wall_s": round(time.time() - t0, 1), "device": str(dev), "n_params": model.d,
+               "wall_s": round(time.time() - t0, 1), "device": str(sim.dev), "n_params": sim.model.d,
                "config": asdict(cfg)}
-    return rows, summary, fine
+    return rows, summary, sim.fine

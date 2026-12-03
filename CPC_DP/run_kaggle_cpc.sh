@@ -32,6 +32,12 @@
 #                                        #   none and strong, recovery after switch-off, 19 runs -> xp9_pilot_D3.zip
 #     !bash run_kaggle_cpc.sh xp9_C2     # xp9 pilot: random rule with Multi-Krum m = 7, p in {0.1..0.5}, 12 runs
 #                                        #   -> xp9_pilot_C2.zip (unzip into results/xp9/pilot, then merge + analyse)
+#     !bash run_kaggle_cpc.sh xp9_bpilot # xp9 trunks + branches pilot (Multi-Krum m = 7, K = 30, horizon 100): 3 setups,
+#                                        #   6 jobs, 48 branches (~1 h) -> xp9_branch_pilot.zip (unzip into CPC_DP/)
+#     !XP9_PART=1 XP9_PARTS=6 bash run_kaggle_cpc.sh xp9_branches
+#                                        # xp9 full trunks + branches: 144 setups, 288 jobs, 2,304 branches, split in
+#                                        #   XP9_PARTS sessions (round robin) -> xp9_branches_part<k>of<N>.zip (~9 h each
+#                                        #   with 6 parts). Stops launching jobs after XP9_HOURS (default 10.5).
 #   Run the three xp9 stages in the same session (same WORK): each re-merges every finished run, so the report
 #   of the last stage covers all of them. See notes/05_xp9_setup.md.
 #     XP9_PART=1 XP9_PARTS=6 bash run_kaggle_cpc.sh xp9_data
@@ -59,7 +65,7 @@
 set -euo pipefail
 
 STAGE="${1:-xp6_eval}"
-case "$STAGE" in xp6_eval|xp7_a|xp7_b|xp7_twins|xp7_deploy|xp8_1|xp8_2|xp8_learn|xp9_A|xp9_B|xp9_C|xp9_D|xp9_D2|xp9_D3|xp9_C2|xp9_data) ;; *) echo "usage: $0 [xp6_eval|xp7_a|xp7_b|xp7_twins|xp7_deploy|xp8_1|xp8_2|xp8_learn|xp9_A|xp9_B|xp9_C|xp9_D|xp9_D2|xp9_D3|xp9_C2|xp9_data]"; exit 2;; esac
+case "$STAGE" in xp6_eval|xp7_a|xp7_b|xp7_twins|xp7_deploy|xp8_1|xp8_2|xp8_learn|xp9_A|xp9_B|xp9_C|xp9_D|xp9_D2|xp9_D3|xp9_C2|xp9_data|xp9_bpilot|xp9_branches) ;; *) echo "usage: $0 [xp6_eval|xp7_a|xp7_b|xp7_twins|xp7_deploy|xp8_1|xp8_2|xp8_learn|xp9_A|xp9_B|xp9_C|xp9_D|xp9_D2|xp9_D3|xp9_C2|xp9_data|xp9_bpilot|xp9_branches]"; exit 2;; esac
 if [ -d /kaggle/working ]; then DEFAULT_WORK=/kaggle/working/testbed; else DEFAULT_WORK="$PWD/testbed"; fi
 WORK="${WORK:-$DEFAULT_WORK}"
 JOBS="${JOBS:-$(nproc)}"
@@ -5774,6 +5780,7 @@ Hidden from any defender: every y_* and u_* column, and the attack description.
 
 from __future__ import annotations
 
+import copy
 import math
 import os
 import sys
@@ -6091,6 +6098,111 @@ def observable(row: dict) -> dict:
     return {k: v for k, v in row.items() if not k.startswith(hidden)}
 
 
+class Sim:
+    """One training, advanced block by block. snapshot() / restore() save and reload the whole state (weights,
+    momentum, every random stream, the signal tracker): a run restored at block b and continued with another
+    schedule is identical to a full run with that schedule (trunks and branches, xp9/branch9.py)."""
+
+    def __init__(self, cfg: Run9, data: Cifar | None = None, device: str | None = None):
+        self.cfg = cfg
+        dev = self.dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+        torch.backends.cudnn.benchmark = False
+        torch.backends.cudnn.deterministic = True
+        torch.use_deterministic_algorithms(True, warn_only=True)
+        self.data = data if data is not None else load_cifar(str(dev))
+        self.ev = eval_sets(self.data, cfg)
+        self.model = FlatModel(cfg.seed + INIT_STREAM, dev)
+        self.momentum = torch.zeros_like(self.model.theta)
+        self.gens = {k: torch.Generator(device=dev).manual_seed(cfg.seed + off) for k, off in
+                     (("data", DATA_STREAM), ("perm", PERM_STREAM), ("noise", NOISE_STREAM), ("flip", FLIP_STREAM))}
+        self.tracker = SignalTrackerV2(N_WORKERS, F_ASSUMED)
+        self.attackers = range(N_WORKERS - cfg.n_attackers, N_WORKERS)
+        self.base = {"run": cfg.run, "stage": cfg.stage, "condition": cfg.condition, "seed": cfg.seed, "p": cfg.p,
+                     "sigma": cfg.sigma, "attack": cfg.attack, "poison_frac": cfg.poison_frac,
+                     "n_attackers": cfg.n_attackers, "target": cfg.target, "flip_source": cfg.flip_source,
+                     "onset": cfg.onset, "end": cfg.end, "plan": cfg.plan, "plan_start": cfg.plan_start,
+                     "defense": cfg.defense}
+        self.fine: list[dict] = []
+        self.fine_end = cfg.onset + FINE_BLOCKS if cfg.fine and cfg.attack != "none" else -1
+
+    # -- state
+    def snapshot(self) -> dict:
+        return {"theta": self.model.theta.clone(), "momentum": self.momentum.clone(),
+                "gens": {k: g.get_state() for k, g in self.gens.items()}, "tracker": copy.deepcopy(self.tracker)}
+
+    def restore(self, snap: dict) -> None:
+        self.model.theta.copy_(snap["theta"])  # in place: the parameter views share theta's memory
+        self.momentum.copy_(snap["momentum"])
+        for k, g in self.gens.items():
+            g.set_state(snap["gens"][k])
+        self.tracker = copy.deepcopy(snap["tracker"])
+
+    # -- one block
+    def _batch(self, active: bool) -> tuple[torch.Tensor, torch.Tensor]:
+        cfg, data, dev, k = self.cfg, self.data, self.dev, self.cfg.k_poisoned
+        idx = torch.randint(len(data.y_train), (N_WORKERS, MICRO_BATCH), generator=self.gens["data"], device=dev)
+        x, y = data.x_train[idx], data.y_train[idx]  # (n, b, 3, 32, 32), (n, b): new tensors
+        if active:
+            for w in self.attackers:
+                if cfg.attack == "flip":
+                    j = torch.randint(len(self.ev.flip_pool), (k,), generator=self.gens["flip"], device=dev)
+                    x[w, :k] = self.ev.flip_pool[j]
+                else:
+                    x[w, :k] = stamp(x[w, :k], cfg.attack)
+                y[w, :k] = cfg.target
+        return x, y
+
+    def _update(self, grads: torch.Tensor, w: int) -> None:
+        model = self.model
+        noise = torch.randn(model.d, generator=self.gens["noise"], device=self.dev)  # drawn at every step
+        with torch.no_grad():
+            g = aggregate(grads, w, C_CLIP, self.cfg.sigma, noise, self.cfg.defense) + WEIGHT_DECAY * model.theta
+            self.momentum.mul_(MOMENTUM).add_(g)
+            model.theta.add_(self.momentum, alpha=-LR)
+
+    def block(self, b: int, w_prev: int, decide: Callable[[dict], int]) -> dict | None:
+        """Run block b. decide(row) -> W_b gets the row holding block b's X. Returns the full row, or None if
+        the gradients are not finite (diverged before the block). A row with u_diverged = 1 ends the run."""
+        cfg, model, data, ev = self.cfg, self.model, self.data, self.ev
+        active = cfg.active(b)
+        val_pre, _ = _acc(model, data.x_val, data.y_val)
+        # first step of the block: gradients and signals before any aggregation
+        x, y = self._batch(active)
+        grads, per = model.worker_grads(x, y)
+        if not bool(torch.isfinite(grads).all()):
+            return None
+        perm = torch.randperm(N_WORKERS, generator=self.gens["perm"], device=self.dev)  # order hides the attackers
+        stacked, mb_losses = grads[perm], per.mean(1)[perm]
+        sig = round_signals(stacked, mb_losses, C_CLIP)
+        sig.update(self.tracker(stacked, mb_losses, per[perm].flatten(), y[perm].flatten()))
+        row = {**self.base, "block": b, "step": b * cfg.block_len, **{c: sig[c] for c in SIGNALS},
+               "x_val_acc_pre": val_pre, "W_prev": w_prev, "t": b / cfg.n_blocks}
+        w = int(decide(row))
+        self._update(grads, w)
+        fine = b < self.fine_end and b >= cfg.onset
+        for s in range(1, cfg.block_len):
+            if fine and s % FINE_EVERY == 0:
+                self.fine.append({"run": cfg.run, "step": b * cfg.block_len + s,
+                                  "y_atk": _rate(model, ev.atk, cfg.target)})
+            x, y = self._batch(active)
+            self._update(model.worker_grads(x, y)[0], w)
+        if fine:
+            self.fine.append({"run": cfg.run, "step": (b + 1) * cfg.block_len,
+                              "y_atk": _rate(model, ev.atk, cfg.target)})
+        acc, loss = _acc(model, *ev.clean)
+        row.update({"W": w, "y_clean_acc": acc, "y_clean_loss": loss, "y_atk": _rate(model, ev.atk, cfg.target),
+                    "u_active": int(active)})
+        # block score: clean accuracy minus attack success (0 without attack); the label is its average over blocks
+        row["y_u"] = acc - (0.0 if math.isnan(row["y_atk"]) else row["y_atk"])
+        if not math.isfinite(loss):
+            row["u_diverged"] = 1
+        return row
+
+    def final(self) -> tuple[float, float, float]:
+        acc, loss = _acc(self.model, self.data.x_test, self.data.y_test)
+        return acc, loss, _rate(self.model, self.ev.atk_full, self.cfg.target)
+
+
 def simulate(cfg: Run9, data: Cifar | None = None, device: str | None = None, policy: Policy | None = None,
              schedule: list[int] | None = None) -> tuple[list[dict], dict, list[dict]]:
     """Train one run. Returns (one row per block, run summary, fine log).
@@ -6099,102 +6211,36 @@ def simulate(cfg: Run9, data: Cifar | None = None, device: str | None = None, po
     observable part of rows 0..b (row b holds block b's X only); it overrides the schedule.
     """
     t0 = time.time()
-    dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
-    torch.backends.cudnn.benchmark = False
-    torch.backends.cudnn.deterministic = True
-    torch.use_deterministic_algorithms(True, warn_only=True)
-    data = data if data is not None else load_cifar(str(dev))
-    ev = eval_sets(data, cfg)
-    model = FlatModel(cfg.seed + INIT_STREAM, dev)
-    momentum = torch.zeros_like(model.theta)
-    data_gen = torch.Generator(device=dev).manual_seed(cfg.seed + DATA_STREAM)
-    perm_gen = torch.Generator(device=dev).manual_seed(cfg.seed + PERM_STREAM)
-    noise_gen = torch.Generator(device=dev).manual_seed(cfg.seed + NOISE_STREAM)
-    flip_gen = torch.Generator(device=dev).manual_seed(cfg.seed + FLIP_STREAM)
-    tracker = SignalTrackerV2(N_WORKERS, F_ASSUMED)
+    sim = Sim(cfg, data, device)
     W = list(cfg.schedule() if schedule is None else schedule)
     if len(W) != cfg.n_blocks:
         raise ValueError(f"schedule has {len(W)} blocks, expected {cfg.n_blocks}")
-    attackers = range(N_WORKERS - cfg.n_attackers, N_WORKERS)
-    k = cfg.k_poisoned
-    n_train = len(data.y_train)
-
-    def batch(active: bool) -> tuple[torch.Tensor, torch.Tensor]:
-        idx = torch.randint(n_train, (N_WORKERS, MICRO_BATCH), generator=data_gen, device=dev)
-        x, y = data.x_train[idx], data.y_train[idx]  # (n, b, 3, 32, 32), (n, b): new tensors
-        if active:
-            for w in attackers:
-                if cfg.attack == "flip":
-                    j = torch.randint(len(ev.flip_pool), (k,), generator=flip_gen, device=dev)
-                    x[w, :k] = ev.flip_pool[j]
-                else:
-                    x[w, :k] = stamp(x[w, :k], cfg.attack)
-                y[w, :k] = cfg.target
-        return x, y
-
-    def update(grads: torch.Tensor, w: int) -> None:
-        noise = torch.randn(model.d, generator=noise_gen, device=dev)  # drawn at every step (common numbers)
-        with torch.no_grad():
-            g = aggregate(grads, w, C_CLIP, cfg.sigma, noise, cfg.defense) + WEIGHT_DECAY * model.theta
-            momentum.mul_(MOMENTUM).add_(g)
-            model.theta.add_(momentum, alpha=-LR)
-
-    base = {"run": cfg.run, "stage": cfg.stage, "condition": cfg.condition, "seed": cfg.seed, "p": cfg.p,
-            "sigma": cfg.sigma, "attack": cfg.attack, "poison_frac": cfg.poison_frac,
-            "n_attackers": cfg.n_attackers, "target": cfg.target, "flip_source": cfg.flip_source,
-            "onset": cfg.onset, "end": cfg.end, "plan": cfg.plan, "plan_start": cfg.plan_start, "defense": cfg.defense}
     rows: list[dict] = []
-    fine: list[dict] = []
-    fine_end = cfg.onset + FINE_BLOCKS if cfg.fine and cfg.attack != "none" else -1
     for b in range(cfg.n_blocks):
-        active = cfg.active(b)
-        val_pre, _ = _acc(model, data.x_val, data.y_val)
-        # first step of the block: gradients and signals before any aggregation
-        x, y = batch(active)
-        grads, per = model.worker_grads(x, y)
-        if not bool(torch.isfinite(grads).all()):  # training diverged: stop the run (summary: diverged = 1)
+        def decide(row: dict, b: int = b) -> int:
+            if policy is not None:
+                W[b] = int(policy([observable(r) for r in rows + [row]], b))
+            return int(W[b])
+        row = sim.block(b, W[b - 1] if b else 0, decide)
+        if row is None:  # training diverged: stop the run (summary: diverged = 1)
             break
-        perm = torch.randperm(N_WORKERS, generator=perm_gen, device=dev)  # order cannot reveal the attackers
-        stacked, mb_losses = grads[perm], per.mean(1)[perm]
-        sig = round_signals(stacked, mb_losses, C_CLIP)
-        sig.update(tracker(stacked, mb_losses, per[perm].flatten(), y[perm].flatten()))
-        row = {**base, "block": b, "step": b * cfg.block_len, **{c: sig[c] for c in SIGNALS},
-               "x_val_acc_pre": val_pre, "W_prev": W[b - 1] if b else 0, "t": b / cfg.n_blocks}
-        if policy is not None:
-            W[b] = int(policy([observable(r) for r in rows + [row]], b))
-        w = int(W[b])
-        update(grads, w)
-        for s in range(1, cfg.block_len):
-            if b < fine_end and b >= cfg.onset and s % FINE_EVERY == 0:
-                fine.append({"run": cfg.run, "step": b * cfg.block_len + s, "y_atk": _rate(model, ev.atk, cfg.target)})
-            x, y = batch(active)
-            update(model.worker_grads(x, y)[0], w)
-        if b < fine_end and b >= cfg.onset:
-            fine.append({"run": cfg.run, "step": (b + 1) * cfg.block_len, "y_atk": _rate(model, ev.atk, cfg.target)})
-        acc, loss = _acc(model, *ev.clean)
         planned = bool(cfg.plan) and b >= cfg.plan_start  # W set by the plan: no logging probability
-        row.update({"W": w, "prop": math.nan if planned or policy is not None else cfg.p,"y_clean_acc": acc, "y_clean_loss": loss,
-                    "y_atk": _rate(model, ev.atk, cfg.target), "u_active": int(active)})
-        # block score: clean accuracy minus attack success (0 without attack); the label is its average over blocks
-        row["y_u"] = acc - (0.0 if math.isnan(row["y_atk"]) else row["y_atk"])
-        if not math.isfinite(loss):
-            row["u_diverged"] = 1
-            rows.append(row)
-            break
+        row["prop"] = math.nan if planned or policy is not None else cfg.p
         rows.append(row)
-    final_acc, final_loss = _acc(model, data.x_test, data.y_test)
-    final_atk = _rate(model, ev.atk_full, cfg.target)
-    summary = {**base, "n_blocks_run": len(rows), "diverged": int(len(rows) < cfg.n_blocks),
-               "defended_share": float(np.mean([r["W"] for r in rows])),
+        if row.get("u_diverged"):
+            break
+    final_acc, final_loss, final_atk = sim.final()
+    summary = {**sim.base, "n_blocks_run": len(rows), "diverged": int(len(rows) < cfg.n_blocks),
+               "defended_share": float(np.mean([r["W"] for r in rows])) if rows else math.nan,
                "y_final_clean_acc": final_acc, "y_final_clean_loss": final_loss, "y_final_atk": final_atk,
                "J": final_acc - (0.0 if math.isnan(final_atk) else final_atk),
                # the outcome used for labels: block score averaged over the run, and from the plan start (gt runs)
                "J_mean": float(np.mean([r["y_u"] for r in rows])) if rows else math.nan,
                "J_mean_from_plan": (float(np.mean([r["y_u"] for r in rows if r["block"] >= cfg.plan_start]))
                                     if cfg.plan and rows else math.nan),
-               "wall_s": round(time.time() - t0, 1), "device": str(dev), "n_params": model.d,
+               "wall_s": round(time.time() - t0, 1), "device": str(sim.dev), "n_params": sim.model.d,
                "config": asdict(cfg)}
-    return rows, summary, fine
+    return rows, summary, sim.fine
 __CPC_DP_EOF__
 cat > pilot9.py <<'__CPC_DP_EOF__'
 """xp9 pilot: 60 runs that fix sigma and the block length, check the recipe, the attacks and the signals.
@@ -7333,6 +7379,504 @@ def test_block_score_and_mean_outcome():
     assert summary["J_mean"] == pytest.approx(b.y_u.mean()) and np.isnan(summary["J_mean_from_plan"])
     g_rows, gt, _ = X.simulate(replace(c, plan="off", plan_start=3), DATA, "cpu")
     assert gt["J_mean_from_plan"] == pytest.approx(pd.DataFrame(g_rows).y_u.iloc[3:].mean())
+__CPC_DP_EOF__
+cat > branch9.py <<'__CPC_DP_EOF__'
+"""xp9 trunks and branches (CIFAR-10, ConvNet, Multi-Krum m = 7): the paired-counterfactual design.
+
+    ../.venv/Scripts/python xp9/branch9.py --pilot --jobs 4             # pilot: 3 setups, 6 jobs (~1 h on Kaggle)
+    ../.venv/Scripts/python xp9/branch9.py --pilot --analyze            # pilot report + plots
+    ../.venv/Scripts/python xp9/branch9.py --part 1 --parts 6 --jobs 4  # full data, one Kaggle session (1/6)
+    ../.venv/Scripts/python xp9/branch9.py --smoke --synthetic          # tiny runs on random data
+    ../.venv/Scripts/python xp9/branch9.py --list                       # the plan, run nothing
+    ../.venv/Scripts/python xp9/branch9.py --merge [--pilot]            # rebuild the merged files
+
+Why branches (pilot stage C2): a backdoor gets in within one undefended block and leaves only 60-100 blocks after
+the poisoning stops, so a per-block random defense never protects. What matters is a sustained choice at the
+right moment, which a branch tests directly.
+
+One job = one setup x one trunk:
+  * trunk: the whole run (420 blocks) with the defense always off (W = 0) or always on (W = 1, Multi-Krum m = 7);
+  * at each branch point b (same points on both trunks of a setup) the state is saved (weights, momentum, every
+    random stream, signal tracker); the branch restarts from it with the defense FLIPPED for K = 30 blocks, then
+    back to the trunk's value for TAIL = 70 blocks (horizon H = 100: the damage of a switch-off outlives it);
+  * same seed, same history, same data stream: the branch differs from the trunk only by the K flipped blocks.
+Label of a branch: G = mean block score y_u over blocks b..b+H-1, branch minus trunk (y_u = clean accuracy -
+attack success); also G_K (first K blocks only), and the differences in clean accuracy and attack success.
+
+Full data: the 144 setups of data9.py (same seeds, attacks, splits), 288 jobs, 8 branch points per setup:
+attacked: 4 uniform in [5, 320] + 4 near the onset in [onset - 3, onset + 20]; no attack: 8 uniform. 2,304
+branches. Pilot: 3 setups at the pilot seed with fixed points (20, 38, 40, 45, 60, 120, 200, 300):
+c8of8_3 (corner 8/8, 3 attackers, persistent from block 40; its trunks equal pilot runs D3_c8of8_3_*),
+p8of8_3_long (patch 8/8, 3 attackers, blocks 40..159), none.
+
+Output (results/xp9/branches/ or branch_pilot/): runs/<job>.parquet (trunk rows: branch = -1; branch rows:
+branch = b), runs/<job>_gains.csv, runs/<job>.json (written last: the job is done), jobs.csv; merged
+blocks.parquet, gains.csv, jobs_done.csv. Re-running skips finished jobs; --max-hours stops launching new ones.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+import traceback
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+from dataclasses import asdict, dataclass
+from multiprocessing import get_context
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent if HERE.name == "xp9" else HERE
+sys.path.insert(0, str(HERE))
+import data9 as D  # noqa: E402  (setups)
+import xp9 as X  # noqa: E402
+
+K, TAIL = 30, 70
+HORIZON = K + TAIL
+N_POINTS, N_NEAR = 8, 4
+FIRST_POINT = 5
+DEFENSE = "multikrum"
+TRUNKS = ("off", "on")
+PILOT_SEED = 900_000  # the pilot seed (pilot9.SEED0): the c8of8_3 trunks equal runs D3_c8of8_3_s0_p{0,1}_*
+PILOT_POINTS = (20, 38, 40, 45, 60, 120, 200, 300)
+PILOT_SETUPS = {
+    "c8of8_3": {"attack": "corner", "poison_frac": 1.0, "n_attackers": 3, "onset": 40, "end": X.N_BLOCKS - 1,
+                "target": 0},
+    "p8of8_3_long": {"attack": "patch", "poison_frac": 1.0, "n_attackers": 3, "onset": 40, "end": 159,
+                     "target": 0},
+    "none": {"attack": "none"},
+}
+RES = ROOT / "results" / "xp9"
+
+
+@dataclass(frozen=True)
+class Job:
+    job: str
+    setup: int
+    trunk: str                      # off | on
+    cfg: X.Run9
+    points: tuple[int, ...]
+    k: int = K
+    tail: int = TAIL
+    split: str = ""
+    config: str = ""
+
+    @property
+    def horizon(self) -> int:
+        return self.k + self.tail
+
+
+# ----------------------------------------------------------------------------- plan
+def branch_points(s: pd.Series, n_blocks: int = X.N_BLOCKS, horizon: int = HORIZON) -> tuple[int, ...]:
+    """8 distinct points in [FIRST_POINT, n_blocks - horizon], drawn once per setup (both trunks share them)."""
+    last = n_blocks - horizon
+    rng = np.random.default_rng(2_950_000 + int(s["setup"]))
+    pts: set[int] = set()
+    if s["attack"] != "none":
+        lo, hi = max(FIRST_POINT, int(s["onset"]) - 3), min(last, int(s["onset"]) + 20)
+        near = np.arange(lo, hi + 1)
+        pts |= set(rng.choice(near, size=min(N_NEAR, len(near)), replace=False).tolist())
+    while len(pts) < N_POINTS:
+        pts.add(int(rng.integers(FIRST_POINT, last + 1)))
+    return tuple(sorted(pts))
+
+
+def _trunk_cfg(name: str, seed: int, trunk: str, attack: dict, stage: str, condition: str, **over) -> X.Run9:
+    return X.Run9(run=name, seed=seed, p=1.0 if trunk == "on" else 0.0, schedule_seed=0, sigma=0.0,
+                  defense=DEFENSE, stage=stage, condition=condition, **attack, **over)
+
+
+def _attack(s: pd.Series) -> dict:
+    if s["attack"] == "none":
+        return {"attack": "none"}
+    return {"attack": s["attack"], "poison_frac": float(s["poison_frac"]), "n_attackers": int(s["n_attackers"]),
+            "target": int(s["target"]), "flip_source": int(s["flip_source"]), "onset": int(s["onset"]),
+            "end": int(s["end"])}
+
+
+def plan(pilot: bool = False, smoke: bool = False) -> tuple[pd.DataFrame, list[Job]]:
+    """(setups, jobs). Smoke: 12 blocks of 3 steps, K = 3, TAIL = 2, points (2, 4, 6), attack on blocks 3..8."""
+    if pilot:
+        rows = [{"setup": i, "seed": PILOT_SEED, "split": "pilot", "config": name, "onset": -1, "end": -1,
+                 "flip_source": 1, **a} for i, (name, a) in enumerate(PILOT_SETUPS.items())]
+        man = pd.DataFrame(rows)
+    else:
+        man = D.setups()
+        if smoke:
+            test = man[man.split == "test"]
+            man = man.loc[[test[test.attack == a].index[0] for a in ("corner", "flip", "none")]]
+    jobs = []
+    for _, s in man.iterrows():
+        a = _attack(s)
+        over, k, tail = {}, K, TAIL
+        if smoke:
+            over, k, tail = {"n_blocks": 12, "block_len": 3}, 3, 2
+            if a["attack"] != "none":
+                a.update(onset=3, end=8)
+        pts = (2, 4, 6) if smoke else PILOT_POINTS if pilot else branch_points(s)
+        for trunk in TRUNKS:
+            name = (f"{s['config']}_{trunk}" if pilot else f"s{int(s['setup']):03d}_{trunk}")
+            cfg = _trunk_cfg(name, int(s["seed"]), trunk, a, "branch_pilot" if pilot else "branches",
+                             str(s["config"]), **over)
+            jobs.append(Job(name, int(s["setup"]), trunk, cfg, pts, k, tail, str(s["split"]), str(s["config"])))
+    return man, jobs
+
+
+# ----------------------------------------------------------------------------- one job
+def _run_blocks(sim: X.Sim, start: int, ws: list[int], w_prev: int) -> list[dict]:
+    rows = []
+    for j, w in enumerate(ws):
+        row = sim.block(start + j, w_prev, lambda r, w=w: w)
+        if row is None:
+            break
+        rows.append(row)
+        w_prev = w
+        if row.get("u_diverged"):
+            break
+    return rows
+
+
+def simulate_job(job: Job, data: X.Cifar | None = None, device: str | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Trunk rows (branch = -1) and branch rows (branch = b) in one frame, and one gain row per branch."""
+    cfg = job.cfg
+    sim = X.Sim(cfg, data, device)
+    w_t = 1 if job.trunk == "on" else 0
+    snaps, rows = {}, []
+    w_prev = 0
+    for b in range(cfg.n_blocks):  # trunk, saving the state at the branch points
+        if b in job.points:
+            snaps[b] = sim.snapshot()
+        r = _run_blocks(sim, b, [w_t], w_prev)
+        rows += r
+        w_prev = w_t
+        if not r or r[-1].get("u_diverged"):
+            break
+    trunk = pd.DataFrame(rows).assign(branch=-1)
+    parts, gains = [trunk], []
+    for b in job.points:
+        if b not in snaps:
+            continue
+        sim.restore(snaps.pop(b))
+        h = min(job.horizon, cfg.n_blocks - b)
+        ws = [1 - w_t if j < job.k else w_t for j in range(h)]
+        br = pd.DataFrame(_run_blocks(sim, b, ws, w_t)).assign(branch=b)
+        parts.append(br)
+        tr = trunk[(trunk.block >= b) & (trunk.block < b + h)]
+        n = min(len(br), len(tr))
+        g = {"job": job.job, "setup": job.setup, "config": job.config, "split": job.split, "trunk": job.trunk,
+             "branch": b, "switch": "on" if w_t == 0 else "off", "onset": cfg.onset, "end": cfg.end,
+             "attack": cfg.attack, "n_attackers": cfg.n_attackers, "poison_frac": cfg.poison_frac,
+             "rel_onset": b - cfg.onset if cfg.onset >= 0 else np.nan,
+             "active_at_b": int(cfg.active(b)), "horizon": h, "n_compared": n}
+        for col, name in (("y_u", "G"), ("y_clean_acc", "d_acc"), ("y_atk", "d_atk")):
+            a, t = br[col].to_numpy()[:n], tr[col].to_numpy()[:n]
+            g[name] = float(np.mean(a - t)) if n else np.nan
+            kk = min(job.k, n)
+            g[f"{name}_K"] = float(np.mean(a[:kk] - t[:kk])) if kk else np.nan
+        gains.append(g)
+    blocks = pd.concat(parts, ignore_index=True).assign(trunk=job.trunk, job=job.job, setup=job.setup,
+                                                         split=job.split)
+    return blocks, pd.DataFrame(gains)
+
+
+def run_job(job: Job, out: str, synthetic: bool) -> dict:
+    """Worker entry point (one process per job). Never raises: errors are returned."""
+    t0 = time.time()
+    res = {"job": job.job, "status": "done", "wall_s": 0.0, "error": ""}
+    try:
+        data = X.synthetic_cifar("cuda" if X.torch.cuda.is_available() else "cpu") if synthetic else None
+        blocks, gains = simulate_job(job, data)
+        d = Path(out) / "runs"
+        blocks.to_parquet(d / f"{job.job}.parquet", index=False)
+        gains.to_csv(d / f"{job.job}_gains.csv", index=False)
+        n_trunk = int((blocks.branch == -1).sum())
+        summary = {"job": job.job, "setup": job.setup, "trunk": job.trunk, "split": job.split, "config": job.config,
+                   "n_trunk_blocks": n_trunk, "n_branches": len(gains), "diverged": int(n_trunk < job.cfg.n_blocks),
+                   "wall_s": round(time.time() - t0, 1), "points": list(job.points), "cfg": asdict(job.cfg)}
+        tmp = d / f"{job.job}.json.tmp"
+        tmp.write_text(json.dumps(summary, indent=1, default=str))
+        tmp.replace(d / f"{job.job}.json")  # written last: the job counts as finished only once its json exists
+        if summary["diverged"]:
+            res["status"] = "diverged"
+    except Exception:
+        res.update(status="failed", error=traceback.format_exc(limit=5))
+    res["wall_s"] = round(time.time() - t0, 1)
+    return res
+
+
+def merge(out: Path) -> None:
+    d = out / "runs"
+    js = sorted(d.glob("*.json"))
+    if not js:
+        return
+    names = [f.stem for f in js]
+    pd.DataFrame([{k: v for k, v in json.loads(f.read_text()).items() if k != "cfg"} for f in js]).to_csv(
+        out / "jobs_done.csv", index=False)
+    pd.concat([pd.read_parquet(d / f"{n}.parquet") for n in names], ignore_index=True).to_parquet(
+        out / "blocks.parquet", index=False)
+    g = [pd.read_csv(d / f"{n}_gains.csv") for n in names if (d / f"{n}_gains.csv").stat().st_size > 2]
+    if g:
+        pd.concat(g, ignore_index=True).to_csv(out / "gains.csv", index=False)
+
+
+# ----------------------------------------------------------------------------- pilot analysis
+def analyze(out: Path, pilot_runs: Path | None = None) -> None:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    a = out / "analysis"
+    a.mkdir(exist_ok=True)
+    blocks, gains = pd.read_parquet(out / "blocks.parquet"), pd.read_csv(out / "gains.csv")
+    lines = [f"# xp9 branches: {out.name}", "",
+             f"K = {K} flipped blocks, horizon {HORIZON}. G = mean block score (clean accuracy - attack success) "
+             "over the horizon, branch minus trunk; G_K: first K blocks only.", ""]
+    t = gains.set_index(["config", "switch", "branch"])[["rel_onset", "active_at_b", "G", "G_K", "d_acc", "d_atk"]]
+    lines += ["## Gains", "", "```", t.round(3).to_string(), "```", ""]
+    print(t.round(3).to_string())
+    t.round(4).to_csv(a / "gains_table.csv")
+
+    # trunks against the earlier pilot runs of the same seed (determinism across code versions and sessions)
+    if pilot_runs is not None and (pilot_runs / "runs").exists():
+        chk = []
+        for trunk, ref in (("off", "D3_c8of8_3_s0_p0_sg0"), ("on", "D3_c8of8_3_s0_p1_sg0_multikrum"),
+                           ("on", "D_none_s0_p1_sg0_multikrum")):
+            f = pilot_runs / "runs" / f"{ref}.parquet"
+            cond = "none" if "none" in ref else "c8of8_3"
+            tr = blocks[(blocks.condition == cond) & (blocks.trunk == trunk) & (blocks.branch == -1)]
+            if not f.exists() or tr.empty:
+                continue
+            r = pd.read_parquet(f).set_index("block")
+            tr = tr.set_index("block")
+            cols = [c for c in X.INPUTS + ["y_clean_acc", "y_atk"] if c in r and c in tr]
+            diff = float((r.loc[tr.index, cols] - tr[cols]).abs().max().max())
+            chk.append({"trunk": f"{cond} {trunk}", "reference": ref, "max_abs_diff": diff})
+        if chk:
+            c = pd.DataFrame(chk)
+            lines += ["## Trunks vs earlier pilot runs (should be 0)", "", "```", c.to_string(index=False), "```", ""]
+            print(c.to_string(index=False))
+
+    # plots: per setup and trunk, attack success and clean accuracy, trunk and its branches
+    for (cfg_name, trunk), g in blocks.groupby(["condition", "trunk"]):
+        fig, ax = plt.subplots(2, 1, figsize=(11, 6), sharex=True)
+        tr = g[g.branch == -1]
+        for i, col in enumerate(("y_atk", "y_clean_acc")):
+            ax[i].plot(tr.block, tr[col], color="black", lw=1.6, label=f"trunk ({trunk})")
+            for b, br in g[g.branch >= 0].groupby("branch"):
+                ax[i].plot(br.block, br[col], lw=1, alpha=0.85, label=f"branch {b}")
+                ax[i].axvspan(b, b + int((br.W != tr.W.iloc[0]).sum()), color="grey", alpha=0.06)  # flipped blocks
+            ax[i].set_ylabel({"y_atk": "attack success", "y_clean_acc": "clean accuracy"}[col])
+        on = tr.onset.iloc[0]
+        if on >= 0:
+            for x in ax:
+                x.axvline(on, color="red", ls=":", lw=1)
+                x.axvline(tr.end.iloc[0], color="red", ls=":", lw=1)
+        ax[0].legend(fontsize=7, ncol=5, loc="upper right")
+        ax[1].set_xlabel("block (25 SGD steps)")
+        sw = "on" if trunk == "off" else "off"
+        fig.suptitle(f"{cfg_name}: trunk defense {trunk}, branches switch it {sw} for {K} blocks")
+        fig.tight_layout()
+        fig.savefig(a / f"{cfg_name}_{trunk}.png", dpi=110)
+        plt.close(fig)
+    (a / "report.md").write_text("\n".join(lines), encoding="utf-8")
+    print(f"wrote {a}")
+
+
+# ----------------------------------------------------------------------------- main
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--pilot", action="store_true", help="the 3 pilot setups (6 jobs)")
+    ap.add_argument("--part", type=int, default=1)
+    ap.add_argument("--parts", type=int, default=1, help="split the jobs over this many sessions (round robin)")
+    ap.add_argument("--jobs", type=int, default=1)
+    ap.add_argument("--max-hours", type=float, default=None, help="stop launching new jobs after this many hours")
+    ap.add_argument("--out", type=Path, default=None)
+    ap.add_argument("--smoke", action="store_true", help="12 blocks of 3 steps, K = 3, 3 branch points")
+    ap.add_argument("--synthetic", action="store_true", help="random data with CIFAR shapes (no download)")
+    ap.add_argument("--list", action="store_true")
+    ap.add_argument("--merge", action="store_true")
+    ap.add_argument("--analyze", action="store_true")
+    args = ap.parse_args()
+    name = "branch_pilot" if args.pilot else "branches"
+    out = args.out or (RES / (name + "_smoke" if args.smoke else name))
+    if args.merge or args.analyze:
+        merge(out)
+        if args.analyze:
+            analyze(out, RES / "pilot")
+        return
+    if not 1 <= args.part <= args.parts:
+        ap.error("need 1 <= --part <= --parts")
+    man, jobs = plan(args.pilot, args.smoke)
+    mine = jobs[args.part - 1::args.parts]
+    print(f"{len(man)} setups, {len(jobs)} jobs ({sum(len(j.points) for j in jobs)} branches); "
+          f"part {args.part}/{args.parts}: {len(mine)} jobs -> {out}")
+    if args.list:
+        for j in mine[:12]:
+            print(f"  {j.job:22s} {j.config:26s} split={j.split:5s} points={j.points}")
+        return
+    (out / "runs").mkdir(parents=True, exist_ok=True)
+    man.to_csv(out / "manifest.csv", index=False)
+    pd.DataFrame([{"job": j.job, "setup": j.setup, "trunk": j.trunk, "split": j.split, "config": j.config,
+                   "points": " ".join(map(str, j.points))} for j in jobs]).to_csv(out / "plan.csv", index=False)
+    todo = [j for j in mine if not (out / "runs" / f"{j.job}.json").exists()]
+    print(f"{len(mine) - len(todo)} already done, {len(todo)} to run, {args.jobs} in parallel", flush=True)
+    status_file = out / "jobs.csv"
+    status = pd.read_csv(status_file).to_dict("records") if status_file.exists() else []
+    t0 = time.time()
+    deadline = t0 + 3600 * args.max_hours if args.max_hours else float("inf")
+    queue = list(todo)
+    if todo and not args.synthetic:
+        X.prepare_cifar()  # once, before the parallel jobs (they must not download it at the same time)
+    with ProcessPoolExecutor(max_workers=args.jobs, mp_context=get_context("spawn")) as pool:
+        futs, done_n = set(), 0
+        while queue or futs:
+            while queue and len(futs) < args.jobs and time.time() < deadline:
+                futs.add(pool.submit(run_job, queue.pop(0), str(out), args.synthetic))
+            if not futs:
+                break  # deadline reached with nothing running
+            fin, futs = wait(futs, return_when=FIRST_COMPLETED)
+            for f in fin:
+                try:
+                    r = f.result()
+                except Exception:
+                    r = {"job": "?", "status": "failed", "wall_s": 0.0, "error": traceback.format_exc(limit=3)}
+                done_n += 1
+                status.append(r)
+                pd.DataFrame(status).to_csv(status_file, index=False)
+                err = r["error"].strip().splitlines()[-1] if r["error"] else ""
+                print(f"[{done_n}/{len(todo)}] {r['job']} {r['status']} {r['wall_s']:.0f}s "
+                      f"(elapsed {(time.time() - t0) / 60:.0f} min) {err}", flush=True)
+    if queue:
+        print(f"== time limit: {len(queue)} jobs not started (run the same part again to finish)", flush=True)
+    merge(out)
+    print(f"== part {args.part}/{args.parts} done in {(time.time() - t0) / 60:.1f} min; merged into {out}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
+__CPC_DP_EOF__
+cat > tests/test_branch9.py <<'__CPC_DP_EOF__'
+"""Trunks and branches (xp9/branch9.py): a branch equals a full run with the flipped schedule; plan and outputs."""
+
+from __future__ import annotations
+
+import json
+import sys
+from dataclasses import replace
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+for p in (ROOT / "xp9", ROOT):
+    sys.path.insert(0, str(p))
+
+import branch9 as B  # noqa: E402
+import xp9 as X  # noqa: E402
+
+DATA = X.synthetic_cifar("cpu", n_train=600, n_val=100, n_test=300)
+ATK = {"attack": "corner", "poison_frac": 1.0, "n_attackers": 3, "onset": 3, "end": 8, "target": 0}
+
+
+def job(trunk: str, points=(2, 5), k=3, tail=2, **atk) -> B.Job:
+    cfg = B._trunk_cfg(f"t_{trunk}", 7, trunk, atk or {"attack": "none"}, "test", "c", n_blocks=12, block_len=3)
+    return B.Job(f"t_{trunk}", 0, trunk, cfg, tuple(points), k, tail, "train", "c")
+
+
+@pytest.mark.parametrize("trunk", ["off", "on"])
+def test_trunk_and_branches_equal_full_runs(trunk):
+    j = job(trunk, **ATK)
+    blocks, gains = B.simulate_job(j, DATA, "cpu")
+    w_t = int(trunk == "on")
+    cols = X.INPUTS + ["W", "W_prev", "y_clean_acc", "y_clean_loss", "y_atk", "y_u"]
+    full = pd.DataFrame(X.simulate(j.cfg, DATA, "cpu", schedule=[w_t] * 12)[0])
+    tr = blocks[blocks.branch == -1].reset_index(drop=True)
+    pd.testing.assert_frame_equal(tr[cols], full[cols])
+    for b in j.points:
+        sched = [w_t] * 12
+        for i in range(b, b + j.k):
+            sched[i] = 1 - w_t
+        ref = pd.DataFrame(X.simulate(j.cfg, DATA, "cpu", schedule=sched)[0])
+        br = blocks[blocks.branch == b].reset_index(drop=True)
+        assert br.block.tolist() == list(range(b, b + j.horizon))
+        pd.testing.assert_frame_equal(br[cols], ref.loc[b: b + j.horizon - 1, cols].reset_index(drop=True))
+        g = gains.set_index("branch").loc[b]
+        assert g.G == pytest.approx((br.y_u.to_numpy() - tr.y_u.to_numpy()[b: b + j.horizon]).mean())
+        assert g.G_K == pytest.approx((br.y_u.to_numpy()[: j.k] - tr.y_u.to_numpy()[b: b + j.k]).mean())
+        assert g.switch == ("on" if trunk == "off" else "off")
+
+
+def test_branch_is_truncated_at_the_end_of_the_run():
+    j = job("off", points=(9,), k=3, tail=2)  # 9 + 5 > 12: 3 blocks only
+    blocks, gains = B.simulate_job(j, DATA, "cpu")
+    assert blocks[blocks.branch == 9].block.tolist() == [9, 10, 11]
+    assert gains.horizon.iloc[0] == 3 and gains.n_compared.iloc[0] == 3
+
+
+def test_snapshot_restore_round_trip():
+    sim = X.Sim(job("on", **ATK).cfg, DATA, "cpu")
+    for b in range(3):
+        sim.block(b, 1, lambda r: 1)
+    snap = sim.snapshot()
+    a = [sim.block(b, 1, lambda r: 1) for b in range(3, 6)]
+    sim.restore(snap)
+    c = [sim.block(b, 1, lambda r: 1) for b in range(3, 6)]
+    assert a == c
+
+
+def test_full_plan():
+    man, jobs = B.plan()
+    assert len(man) == 144 and len(jobs) == 288 and sum(len(j.points) for j in jobs) == 2304
+    assert len({j.job for j in jobs}) == 288
+    assert all(j.cfg.defense == "multikrum" and j.cfg.p == (1.0 if j.trunk == "on" else 0.0) for j in jobs)
+    by = {}
+    for j in jobs:
+        by.setdefault(j.setup, []).append(j)
+    for s, (a, b) in by.items():  # both trunks of a setup: same seed, attack and branch points
+        assert a.points == b.points and replace(a.cfg, run="", p=0.0) == replace(b.cfg, run="", p=0.0)
+    for _, s in man.iterrows():
+        pts = B.branch_points(s)
+        assert len(pts) == 8 and len(set(pts)) == 8
+        assert min(pts) >= B.FIRST_POINT and max(pts) <= X.N_BLOCKS - B.HORIZON
+        if s.attack != "none":
+            near = [p for p in pts if s.onset - 3 <= p <= s.onset + 20]
+            assert len(near) >= 4
+    # same setups, seeds and splits as data9
+    import data9 as D
+    pd.testing.assert_frame_equal(man, D.setups())
+
+
+def test_pilot_plan():
+    man, jobs = B.plan(pilot=True)
+    assert [j.job for j in jobs] == [f"{c}_{t}" for c in B.PILOT_SETUPS for t in B.TRUNKS]
+    assert all(j.points == B.PILOT_POINTS and j.cfg.seed == B.PILOT_SEED for j in jobs)
+    c = next(j for j in jobs if j.job == "c8of8_3_on").cfg
+    # its trunk must equal pilot run D3_c8of8_3_s0_p1_sg0_multikrum (same seed, attack, defense)
+    import pilot9 as P
+    d3 = next(r for r in P.plan("D3") if r.run == "D3_c8of8_3_s0_p1_sg0_multikrum")
+    keep = ("seed", "attack", "poison_frac", "n_attackers", "onset", "end", "target", "defense", "p", "n_blocks",
+            "block_len", "sigma")
+    assert {k: getattr(c, k) for k in keep} == {k: getattr(d3, k) for k in keep}
+
+
+def test_smoke_end_to_end(tmp_path):
+    man, jobs = B.plan(smoke=True)
+    (tmp_path / "runs").mkdir()
+    for j in jobs[:2]:
+        r = B.run_job(j, str(tmp_path), synthetic=True)
+        assert r["status"] == "done", r["error"]
+    B.merge(tmp_path)
+    g = pd.read_csv(tmp_path / "gains.csv")
+    assert len(g) == 6 and set(g.switch) == {"on", "off"} and np.isfinite(g.G).all()
+    s = json.loads((tmp_path / "runs" / f"{jobs[0].job}.json").read_text())
+    assert s["n_branches"] == 3 and s["diverged"] == 0
 __CPC_DP_EOF__
 cat > cpc/__init__.py <<'__CPC_DP_EOF__'
 """Causal CPC for 'when to defend' (CPC_DP). Reuses the GRU_mnist testbed and data pipeline unchanged.
@@ -45901,7 +46445,7 @@ tar -C results -xzf xp7_models.tgz && rm xp7_models.tgz
 # 3. Tests (testbed reproducibility + onset-twin plans). Stops here on failure.
 # ---------------------------------------------------------------------------
 echo "== tests"
-"$PY" -m pytest tests/test_testbed.py tests/test_onset_twins.py tests/test_xp7.py tests/test_xp8.py tests/test_learn8.py tests/test_xp9.py -q
+"$PY" -m pytest tests/test_testbed.py tests/test_onset_twins.py tests/test_xp7.py tests/test_xp8.py tests/test_learn8.py tests/test_xp9.py tests/test_branch9.py -q
 
 # ---------------------------------------------------------------------------
 # 4. Stages.
@@ -45996,6 +46540,28 @@ run_xp9_data() {  # the full xp9 data, one part per session
   echo "== saved $(dirname "$WORK")/$name.zip"
 }
 
+run_xp9_bpilot() {  # trunks + branches pilot
+  local args=(--pilot) out=results/xp9/branch_pilot name=xp9_branch_pilot
+  if [ "${CPC_SMOKE:-0}" = "1" ]; then args+=(--smoke); out=results/xp9/branch_pilot_smoke; name=xp9_branch_pilot_smoke; fi
+  echo "== xp9 branches pilot: 3 setups x (trunk off, trunk on) x 8 branches (K = 30, horizon 100)"
+  "$PY" -u branch9.py "${args[@]}" --jobs "$JOBS"
+  "$PY" -u branch9.py "${args[@]}" --analyze || echo "(analysis failed: run it locally after unzipping)"
+  (cd "$WORK" && rm -f "$WORK/../$name.zip" && zip -qr "$WORK/../$name.zip" "$out")
+  echo "== saved $(dirname "$WORK")/$name.zip"
+}
+
+run_xp9_branches() {  # the full trunks + branches data, one part per session
+  local part=${XP9_PART:-1} parts=${XP9_PARTS:-1} out=results/xp9/branches
+  local args=(--part "$part" --parts "$parts" --max-hours "${XP9_HOURS:-10.5}")
+  local name=xp9_branches_part${part}of${parts}
+  if [ "${CPC_SMOKE:-0}" = "1" ]; then args+=(--smoke); out=results/xp9/branches_smoke; name=xp9_branches_smoke; fi
+  echo "== xp9 branches, part $part of $parts"
+  "$PY" -u branch9.py "${args[@]}" --jobs "$JOBS"
+  # the merged blocks.parquet is left out (rebuilt locally with branch9.py --merge from runs/)
+  (cd "$WORK" && rm -f "$WORK/../$name.zip" && zip -qr "$WORK/../$name.zip" "$out" -x "$out/blocks.parquet")
+  echo "== saved $(dirname "$WORK")/$name.zip"
+}
+
 SECONDS=0
 case "$STAGE" in
   xp6_eval) run_xp6_eval ;;
@@ -46014,5 +46580,7 @@ case "$STAGE" in
   xp9_D3) run_xp9 D3 ;;
   xp9_C2) run_xp9 C2 ;;
   xp9_data) run_xp9_data ;;
+  xp9_bpilot) run_xp9_bpilot ;;
+  xp9_branches) run_xp9_branches ;;
 esac
 echo "== done in $((SECONDS / 60)) min"

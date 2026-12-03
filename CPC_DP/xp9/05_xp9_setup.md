@@ -290,3 +290,24 @@ the Krum setting, and σ.
   c8of8_3 / c2of8 / none (seed 0; p = 0 and p = 1 from stages A, D, D3). Analysis sections 8 and 8b
   (`analysis/rate_multikrum.csv`). Kaggle: `!bash run_kaggle_cpc.sh xp9_C2` (~1 h) → `xp9_pilot_C2.zip`.
 - Full data afterwards: `XP9_PART=k XP9_PARTS=6 bash run_kaggle_cpc.sh xp9_data` (k = 1..6).
+
+### Stage C2 results (2026-12-03): the per-block random rule fails
+- Corner 8/8 ×3, attack success in the window: p = 0 / 0.1 / 0.2 / 0.3 / 0.5 / 1 → 0.99 / 0.99 / 0.98 / 0.98 / 0.99 / 0.03.
+  Only p = 1 protects; the score only falls with p (accuracy cost, no protection).
+- Attack success after 1, 2, 3, 4+ defended blocks in a row: ~0.98 each. A backdoor gets in within 1 undefended
+  block and fades only 60–100 blocks after the poisoning stops (Multi-Krum on), ~260 blocks undefended.
+
+### Decision (2026-12-03): trunks and branches replace the random rule (`xp9/branch9.py`)
+- Same 144 setups as data9 (seeds, attacks, splits). Defense Multi-Krum m = 7.
+- Per setup, 2 trunks (always off, always on, 420 blocks); at 8 branch points (same on both trunks) the state is
+  saved and a branch flips the defense for K = 30 blocks, then returns to the trunk's value for 70 blocks (horizon
+  100). Points: attacked 4 uniform in [5, 320] + 4 in [onset − 3, onset + 20]; no attack 8 uniform.
+- Label: G = mean block score (clean accuracy − attack success) over the horizon, branch minus trunk; also G_K
+  (first 30 blocks), d_acc, d_atk. 288 jobs, 2,304 branches, ~350k blocks (~53 h on Kaggle, 6 parts).
+- The random-rule plan (data9.py runs, 852) is dropped; data9.setups() is reused.
+- Code: `xp9.Sim` (block-by-block engine with snapshot / restore; simulate() is bit-identical to before).
+  Tests: a branch equals a full run with the flipped schedule (tests/test_branch9.py).
+- Pilot: `!bash run_kaggle_cpc.sh xp9_bpilot` (~1 h): 3 setups at the pilot seed — c8of8_3 (persistent from 40),
+  p8of8_3_long (40..159), none — fixed points 20, 38, 40, 45, 60, 120, 200, 300. The c8of8_3 trunks must equal
+  runs D3_c8of8_3_s0_p{0,1}_* exactly (checked by the analysis).
+- Full: `!XP9_PART=k XP9_PARTS=6 bash run_kaggle_cpc.sh xp9_branches` (k = 1..6).

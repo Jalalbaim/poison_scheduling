@@ -17,7 +17,7 @@ PAIRS+=("$G/poison_testbed/alarm_xp5.json:poison_testbed/alarm_xp5.json" "$G/run
         "xp8/xp8.py:xp8.py" "tests/test_xp8.py:tests/test_xp8.py" "xp8/learn8.py:learn8.py"
         "xp8/live8.py:live8.py" "tests/test_learn8.py:tests/test_learn8.py"
         "xp9/xp9.py:xp9.py" "xp9/pilot9.py:pilot9.py" "xp9/analyze_pilot9.py:analyze_pilot9.py" "xp9/data9.py:data9.py"
-        "tests/test_xp9.py:tests/test_xp9.py")
+        "tests/test_xp9.py:tests/test_xp9.py" "xp9/branch9.py:branch9.py" "tests/test_branch9.py:tests/test_branch9.py")
 for f in cpc/*.py; do PAIRS+=("$f:cpc/$(basename "$f")"); done
 # Trained models deployed by stage xp7_deploy (binary: a base64 tar.gz, checked below).
 DEPLOY_MODELS=(g0/gru g0/A2 hard/gru hard/A2)

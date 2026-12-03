@@ -2,7 +2,7 @@
 # 3. Tests (testbed reproducibility + onset-twin plans). Stops here on failure.
 # ---------------------------------------------------------------------------
 echo "== tests"
-"$PY" -m pytest tests/test_testbed.py tests/test_onset_twins.py tests/test_xp7.py tests/test_xp8.py tests/test_learn8.py tests/test_xp9.py -q
+"$PY" -m pytest tests/test_testbed.py tests/test_onset_twins.py tests/test_xp7.py tests/test_xp8.py tests/test_learn8.py tests/test_xp9.py tests/test_branch9.py -q
 
 # ---------------------------------------------------------------------------
 # 4. Stages.
@@ -97,6 +97,28 @@ run_xp9_data() {  # the full xp9 data, one part per session
   echo "== saved $(dirname "$WORK")/$name.zip"
 }
 
+run_xp9_bpilot() {  # trunks + branches pilot
+  local args=(--pilot) out=results/xp9/branch_pilot name=xp9_branch_pilot
+  if [ "${CPC_SMOKE:-0}" = "1" ]; then args+=(--smoke); out=results/xp9/branch_pilot_smoke; name=xp9_branch_pilot_smoke; fi
+  echo "== xp9 branches pilot: 3 setups x (trunk off, trunk on) x 8 branches (K = 30, horizon 100)"
+  "$PY" -u branch9.py "${args[@]}" --jobs "$JOBS"
+  "$PY" -u branch9.py "${args[@]}" --analyze || echo "(analysis failed: run it locally after unzipping)"
+  (cd "$WORK" && rm -f "$WORK/../$name.zip" && zip -qr "$WORK/../$name.zip" "$out")
+  echo "== saved $(dirname "$WORK")/$name.zip"
+}
+
+run_xp9_branches() {  # the full trunks + branches data, one part per session
+  local part=${XP9_PART:-1} parts=${XP9_PARTS:-1} out=results/xp9/branches
+  local args=(--part "$part" --parts "$parts" --max-hours "${XP9_HOURS:-10.5}")
+  local name=xp9_branches_part${part}of${parts}
+  if [ "${CPC_SMOKE:-0}" = "1" ]; then args+=(--smoke); out=results/xp9/branches_smoke; name=xp9_branches_smoke; fi
+  echo "== xp9 branches, part $part of $parts"
+  "$PY" -u branch9.py "${args[@]}" --jobs "$JOBS"
+  # the merged blocks.parquet is left out (rebuilt locally with branch9.py --merge from runs/)
+  (cd "$WORK" && rm -f "$WORK/../$name.zip" && zip -qr "$WORK/../$name.zip" "$out" -x "$out/blocks.parquet")
+  echo "== saved $(dirname "$WORK")/$name.zip"
+}
+
 SECONDS=0
 case "$STAGE" in
   xp6_eval) run_xp6_eval ;;
@@ -115,5 +137,7 @@ case "$STAGE" in
   xp9_D3) run_xp9 D3 ;;
   xp9_C2) run_xp9 C2 ;;
   xp9_data) run_xp9_data ;;
+  xp9_bpilot) run_xp9_bpilot ;;
+  xp9_branches) run_xp9_branches ;;
 esac
 echo "== done in $((SECONDS / 60)) min"

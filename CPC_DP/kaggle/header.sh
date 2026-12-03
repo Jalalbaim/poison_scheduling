@@ -32,6 +32,12 @@
 #                                        #   none and strong, recovery after switch-off, 19 runs -> xp9_pilot_D3.zip
 #     !bash run_kaggle_cpc.sh xp9_C2     # xp9 pilot: random rule with Multi-Krum m = 7, p in {0.1..0.5}, 12 runs
 #                                        #   -> xp9_pilot_C2.zip (unzip into results/xp9/pilot, then merge + analyse)
+#     !bash run_kaggle_cpc.sh xp9_bpilot # xp9 trunks + branches pilot (Multi-Krum m = 7, K = 30, horizon 100): 3 setups,
+#                                        #   6 jobs, 48 branches (~1 h) -> xp9_branch_pilot.zip (unzip into CPC_DP/)
+#     !XP9_PART=1 XP9_PARTS=6 bash run_kaggle_cpc.sh xp9_branches
+#                                        # xp9 full trunks + branches: 144 setups, 288 jobs, 2,304 branches, split in
+#                                        #   XP9_PARTS sessions (round robin) -> xp9_branches_part<k>of<N>.zip (~9 h each
+#                                        #   with 6 parts). Stops launching jobs after XP9_HOURS (default 10.5).
 #   Run the three xp9 stages in the same session (same WORK): each re-merges every finished run, so the report
 #   of the last stage covers all of them. See notes/05_xp9_setup.md.
 #     XP9_PART=1 XP9_PARTS=6 bash run_kaggle_cpc.sh xp9_data
@@ -59,7 +65,7 @@
 set -euo pipefail
 
 STAGE="${1:-xp6_eval}"
-case "$STAGE" in xp6_eval|xp7_a|xp7_b|xp7_twins|xp7_deploy|xp8_1|xp8_2|xp8_learn|xp9_A|xp9_B|xp9_C|xp9_D|xp9_D2|xp9_D3|xp9_C2|xp9_data) ;; *) echo "usage: $0 [xp6_eval|xp7_a|xp7_b|xp7_twins|xp7_deploy|xp8_1|xp8_2|xp8_learn|xp9_A|xp9_B|xp9_C|xp9_D|xp9_D2|xp9_D3|xp9_C2|xp9_data]"; exit 2;; esac
+case "$STAGE" in xp6_eval|xp7_a|xp7_b|xp7_twins|xp7_deploy|xp8_1|xp8_2|xp8_learn|xp9_A|xp9_B|xp9_C|xp9_D|xp9_D2|xp9_D3|xp9_C2|xp9_data|xp9_bpilot|xp9_branches) ;; *) echo "usage: $0 [xp6_eval|xp7_a|xp7_b|xp7_twins|xp7_deploy|xp8_1|xp8_2|xp8_learn|xp9_A|xp9_B|xp9_C|xp9_D|xp9_D2|xp9_D3|xp9_C2|xp9_data|xp9_bpilot|xp9_branches]"; exit 2;; esac
 if [ -d /kaggle/working ]; then DEFAULT_WORK=/kaggle/working/testbed; else DEFAULT_WORK="$PWD/testbed"; fi
 WORK="${WORK:-$DEFAULT_WORK}"
 JOBS="${JOBS:-$(nproc)}"
