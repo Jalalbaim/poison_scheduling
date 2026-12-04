@@ -34,10 +34,10 @@
 #                                        #   -> xp9_pilot_C2.zip (unzip into results/xp9/pilot, then merge + analyse)
 #     !bash run_kaggle_cpc.sh xp9_bpilot # xp9 trunks + branches pilot (Multi-Krum m = 7, K = 30, horizon 100): 3 setups,
 #                                        #   6 jobs, 48 branches (~1 h) -> xp9_branch_pilot.zip (unzip into CPC_DP/)
-#     !XP9_PART=1 XP9_PARTS=6 bash run_kaggle_cpc.sh xp9_branches
+#     !XP9_PART=1 XP9_PARTS=7 bash run_kaggle_cpc.sh xp9_branches
 #                                        # xp9 full trunks + branches: 144 setups, 288 jobs, 2,304 branches, split in
-#                                        #   XP9_PARTS sessions (round robin) -> xp9_branches_part<k>of<N>.zip (~9 h each
-#                                        #   with 6 parts). Stops launching jobs after XP9_HOURS (default 10.5).
+#                                        #   XP9_PARTS sessions (round robin) -> xp9_branches_part<k>of<N>.zip (~8.5 h each
+#                                        #   with 7 parts). Stops launching jobs after XP9_HOURS (default 10.5).
 #   Run the three xp9 stages in the same session (same WORK): each re-merges every finished run, so the report
 #   of the last stage covers all of them. See notes/05_xp9_setup.md.
 #     XP9_PART=1 XP9_PARTS=6 bash run_kaggle_cpc.sh xp9_data

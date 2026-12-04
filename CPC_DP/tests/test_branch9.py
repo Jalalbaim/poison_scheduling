@@ -84,7 +84,7 @@ def test_full_plan():
         assert len(pts) == 8 and len(set(pts)) == 8
         assert min(pts) >= B.FIRST_POINT and max(pts) <= X.N_BLOCKS - B.HORIZON
         if s.attack != "none":
-            near = [p for p in pts if s.onset - 3 <= p <= s.onset + 20]
+            near = [p for p in pts if s.onset - 20 <= p <= s.onset + 5]
             assert len(near) >= 4
     # same setups, seeds and splits as data9
     import data9 as D

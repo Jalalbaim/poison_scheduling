@@ -34,10 +34,10 @@
 #                                        #   -> xp9_pilot_C2.zip (unzip into results/xp9/pilot, then merge + analyse)
 #     !bash run_kaggle_cpc.sh xp9_bpilot # xp9 trunks + branches pilot (Multi-Krum m = 7, K = 30, horizon 100): 3 setups,
 #                                        #   6 jobs, 48 branches (~1 h) -> xp9_branch_pilot.zip (unzip into CPC_DP/)
-#     !XP9_PART=1 XP9_PARTS=6 bash run_kaggle_cpc.sh xp9_branches
+#     !XP9_PART=1 XP9_PARTS=7 bash run_kaggle_cpc.sh xp9_branches
 #                                        # xp9 full trunks + branches: 144 setups, 288 jobs, 2,304 branches, split in
-#                                        #   XP9_PARTS sessions (round robin) -> xp9_branches_part<k>of<N>.zip (~9 h each
-#                                        #   with 6 parts). Stops launching jobs after XP9_HOURS (default 10.5).
+#                                        #   XP9_PARTS sessions (round robin) -> xp9_branches_part<k>of<N>.zip (~8.5 h each
+#                                        #   with 7 parts). Stops launching jobs after XP9_HOURS (default 10.5).
 #   Run the three xp9 stages in the same session (same WORK): each re-merges every finished run, so the report
 #   of the last stage covers all of them. See notes/05_xp9_setup.md.
 #     XP9_PART=1 XP9_PARTS=6 bash run_kaggle_cpc.sh xp9_data
@@ -7404,7 +7404,7 @@ Label of a branch: G = mean block score y_u over blocks b..b+H-1, branch minus t
 attack success); also G_K (first K blocks only), and the differences in clean accuracy and attack success.
 
 Full data: the 144 setups of data9.py (same seeds, attacks, splits), 288 jobs, 8 branch points per setup:
-attacked: 4 uniform in [5, 320] + 4 near the onset in [onset - 3, onset + 20]; no attack: 8 uniform. 2,304
+attacked: 4 uniform in [5, 320] + 4 near the onset in [onset - 20, onset + 5]; no attack: 8 uniform. 2,304
 branches. Pilot: 3 setups at the pilot seed with fixed points (20, 38, 40, 45, 60, 120, 200, 300):
 c8of8_3 (corner 8/8, 3 attackers, persistent from block 40; its trunks equal pilot runs D3_c8of8_3_*),
 p8of8_3_long (patch 8/8, 3 attackers, blocks 40..159), none.
@@ -7477,7 +7477,7 @@ def branch_points(s: pd.Series, n_blocks: int = X.N_BLOCKS, horizon: int = HORIZ
     rng = np.random.default_rng(2_950_000 + int(s["setup"]))
     pts: set[int] = set()
     if s["attack"] != "none":
-        lo, hi = max(FIRST_POINT, int(s["onset"]) - 3), min(last, int(s["onset"]) + 20)
+        lo, hi = max(FIRST_POINT, int(s["onset"]) - 20), min(last, int(s["onset"]) + 5)
         near = np.arange(lo, hi + 1)
         pts |= set(rng.choice(near, size=min(N_NEAR, len(near)), replace=False).tolist())
     while len(pts) < N_POINTS:
@@ -7846,7 +7846,7 @@ def test_full_plan():
         assert len(pts) == 8 and len(set(pts)) == 8
         assert min(pts) >= B.FIRST_POINT and max(pts) <= X.N_BLOCKS - B.HORIZON
         if s.attack != "none":
-            near = [p for p in pts if s.onset - 3 <= p <= s.onset + 20]
+            near = [p for p in pts if s.onset - 20 <= p <= s.onset + 5]
             assert len(near) >= 4
     # same setups, seeds and splits as data9
     import data9 as D

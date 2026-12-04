@@ -311,3 +311,16 @@ the Krum setting, and σ.
   p8of8_3_long (40..159), none — fixed points 20, 38, 40, 45, 60, 120, 200, 300. The c8of8_3 trunks must equal
   runs D3_c8of8_3_s0_p{0,1}_* exactly (checked by the analysis).
 - Full: `!XP9_PART=k XP9_PARTS=6 bash run_kaggle_cpc.sh xp9_branches` (k = 1..6).
+
+### Branch pilot results (2026-12-04)
+- 6 jobs done (attacked ~48 min, no attack ~24 min each, 4 in parallel). Trunks equal the earlier pilot runs
+  exactly (max diff 0.0): save / restore at branch points is exact on GPU.
+- G (horizon 100, branch − trunk), switch on from the off trunk: before the onset by 20 blocks +0.04 (protects
+  10 blocks), at onset − 2 / onset +0.22 / +0.25 (G_K +0.77 / +0.83); 5 or more blocks after the onset −0.04
+  (too late: the backdoor is in and 30 blocks of defense do not clear it while the attack goes on); no attack
+  −0.04 (G_K −0.12). After a long attack ended (block 200): +0.18 — Multi-Krum speeds up the fading.
+- Switch off from the on trunk: during the attack −0.9 (also −0.73 when starting 20 blocks before the onset);
+  no attack, or after the attack ended: +0.04.
+- Reading: the gains are clean and as expected; the switch-on edge is sharp (between the onset and onset + 5).
+  Proposed for the full data: near-onset points in [onset − 20, onset + 5] instead of [onset − 3, onset + 20]
+  (cover the ramp before the onset and the edge), and 7 parts instead of 6 (~8.5 h per session).
