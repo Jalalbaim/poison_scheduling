@@ -324,3 +324,7 @@ the Krum setting, and σ.
 - Reading: the gains are clean and as expected; the switch-on edge is sharp (between the onset and onset + 5).
   Proposed for the full data: near-onset points in [onset − 20, onset + 5] instead of [onset − 3, onset + 20]
   (cover the ramp before the onset and the edge), and 7 parts instead of 6 (~8.5 h per session).
+
+## Full branches data (2026-12-07)
+
+Done: 288 jobs, 2,304 branches. Results and conclusions: `07_xp9_branches_results.md`.

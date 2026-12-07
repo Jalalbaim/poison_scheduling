@@ -2,7 +2,7 @@
 # 3. Tests (testbed reproducibility + onset-twin plans). Stops here on failure.
 # ---------------------------------------------------------------------------
 echo "== tests"
-"$PY" -m pytest tests/test_testbed.py tests/test_onset_twins.py tests/test_xp7.py tests/test_xp8.py tests/test_learn8.py tests/test_xp9.py tests/test_branch9.py -q
+"$PY" -m pytest tests/test_testbed.py tests/test_onset_twins.py tests/test_xp7.py tests/test_xp8.py tests/test_learn8.py tests/test_xp9.py tests/test_branch9.py tests/test_learn9.py -q
 
 # ---------------------------------------------------------------------------
 # 4. Stages.
@@ -119,6 +119,22 @@ run_xp9_branches() {  # the full trunks + branches data, one part per session
   echo "== saved $(dirname "$WORK")/$name.zip"
 }
 
+run_xp9_live() {  # live test of the embedded models A and B on the 36 test setups
+  local args=(--max-hours "${XP9_HOURS:-10.5}") name=xp9_live
+  if [ "${CPC_SMOKE:-0}" = "1" ]; then args+=(--smoke); name=xp9_live_smoke; fi
+  for k in A B; do
+    if [ ! -f results/xp9/learn/$k/best.json ]; then echo "model $k not embedded (run learn9.py, then kaggle/build.sh)" >&2; exit 1; fi
+  done
+  if [ "${CPC_SMOKE:-0}" = "1" ]; then  # smoke: the embedded models, read from the smoke folder
+    mkdir -p results/xp9/learn_smoke && cp -r results/xp9/learn/A results/xp9/learn/B results/xp9/learn_smoke/
+  fi
+  echo "== xp9 live: models A and B decide Multi-Krum at every block of the test setups (switches held 30 blocks)"
+  "$PY" -u live9.py --jobs "$JOBS" --no-report "${args[@]}"
+  local out=learn; [ "${CPC_SMOKE:-0}" = "1" ] && out=learn_smoke
+  (cd "$WORK" && rm -f "$WORK/../$name.zip" && zip -qr "$WORK/../$name.zip" results/xp9/$out/A/live results/xp9/$out/B/live results/xp9/$out/live_status.csv)
+  echo "== saved $(dirname "$WORK")/$name.zip"
+}
+
 SECONDS=0
 case "$STAGE" in
   xp6_eval) run_xp6_eval ;;
@@ -139,5 +155,6 @@ case "$STAGE" in
   xp9_data) run_xp9_data ;;
   xp9_bpilot) run_xp9_bpilot ;;
   xp9_branches) run_xp9_branches ;;
+  xp9_live) run_xp9_live ;;
 esac
 echo "== done in $((SECONDS / 60)) min"
